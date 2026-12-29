@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         TSH自动刷课
-// @version      2.3.0
+// @version      2.3.0-test.10
 // @namespace    wasd258-jpg.tsh-autobrush
 // @description  清华社英语在线自动刷课（双引擎版）。自动识别站点版本：新版 /course_center/ 与旧站 /legacy/ 均支持，装一次即可。功能：自动答题+章节推进+查成绩+学习时长保活。新版支持单选/多选/判断/填空/下拉/拖拽；语音题需真人录音。含结构自检。
 // @author       WASD258-jpg
 // @match        *://www.tsinghuaelt.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      *
 // @license      GPL-3.0-only
 // @icon         https://www.tsinghuaelt.com/favicon.ico
 // @homepageURL  https://github.com/WASD258-jpg/tsh-auto-brush
@@ -16,7 +17,7 @@
 // ==/UserScript==
 
 /*
- * v2.3.0 —— 双引擎版（构建产物）
+ * v2.3.0-test.10 —— 双引擎版（构建产物）
  *
  * ⚠ 本文件由 test/build-dual.js 从 engines/ 目录组装生成，请勿直接编辑。
  *   修改逻辑请改：
@@ -44,7 +45,7 @@ function __TSH_NEW_ENGINE__() {
 
     'use strict';
 
-    const SCRIPT_VERSION = '2.3.0'; // 与 @version 保持一致
+        const SCRIPT_VERSION = '2.3.0-test.10'; // 与 @version 保持一致
 
     // ============================================================================
     // 1. 新站契约常量（逆向自线上产物，构建版本 20260930165203）
@@ -129,21 +130,26 @@ function __TSH_NEW_ENGINE__() {
 
     const $ = (s, p) => Array.from((p || document).querySelectorAll(s));
     const $1 = (s, p) => (p || document).querySelector(s);
-    const sleep = ms => new Promise(r => setTimeout(r, ms));
-    const rnd = (a, b) => a + Math.floor(Math.random() * (b - a));
-    const log = (...a) => { try { console.log('[刷课]', ...a); } catch (e) {} };
+        const sleep = ms => new Promise(r => setTimeout(r, ms));
+        const rnd = (a, b) => a + Math.floor(Math.random() * (b - a));
+        const log = (...a) => { try { console.log('[刷课]', ...a); } catch (e) {} };
+        // Tampermonkey 在 @grant 模式下提供的是 sandbox window，不能作为 UIEventInit.view；
+        // 必须用真实页面的 unsafeWindow 构造 PointerEvent/MouseEvent。
+        const EVENT_VIEW = (function () {
+            try { return typeof unsafeWindow !== 'undefined' ? unsafeWindow : window; } catch (e) { return window; }
+        })();
 
     // 派发完整鼠标序列（antd 组件监听 pointer/mouse 组合，顺序须与真实浏览器一致）
     function click(el) {
         if (!el) return false;
-        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: EVENT_VIEW }));
         return true;
     }
     function clickSeq(el) {
         if (!el) return false;
         const r = el.getBoundingClientRect();
         const x = r.left + r.width / 2, y = r.top + r.height / 2;
-        const base = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+            const base = { bubbles: true, cancelable: true, view: EVENT_VIEW, clientX: x, clientY: y };
         el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 }, base)));
         el.dispatchEvent(new MouseEvent('mousedown', Object.assign({ button: 0, buttons: 1 }, base)));
         el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }, base)));
@@ -154,11 +160,20 @@ function __TSH_NEW_ENGINE__() {
     // 写入文本（适配 React/Vue 受控组件：先置原生值再派发 input/change）
     function fillInput(el, val) {
         if (!el) return false;
+        try { el.focus(); } catch (e) {}
+        fireFocusEvent(el, 'focusin');
         const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value');
         if (setter && setter.set) setter.set.call(el, val); else el.value = val;
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
+        // 主观问答题（essay_questions_answers）的 Vue 组件在 focusout/blur 后才 emit
+        // doRecordChange；只派发 input/change 会导致页面看起来已填，但提交时只有部分题入库。
+        fireFocusEvent(el, 'focusout');
+        try { el.dispatchEvent(new Event('blur', { bubbles: false })); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })); } catch (e) {
+            try { el.dispatchEvent(new Event('mouseout', { bubbles: true })); } catch (e2) {}
+        }
         return true;
     }
     // 派发焦点类事件。FocusEvent 在部分环境（如离线测试的 mock DOM）不存在，
@@ -465,17 +480,90 @@ function __TSH_NEW_ENGINE__() {
         const n = Number(p.errorNumShow);
         return Number.isFinite(n) && n > 0 ? n : Infinity;
     }
+    // 判断元素是否处于真实布局中（不是 v-show / display:none 的隐藏副本）。
+    // 【实测 2026-12-28】阅读器 DOM 会同时保留多个 content-item 的隐藏副本：
+    // 隐藏项的 offsetWidth/offsetHeight 为 0，当前可见项的尺寸非 0。
+    // 测试桩没有 offsetWidth（undefined），退回 getBoundingClientRect，兼容离线回归。
+    function isElementRendered(el) {
+        if (!el) return false;
+        if (typeof el.offsetWidth === 'number' && typeof el.offsetHeight === 'number' &&
+            (el.offsetWidth > 0 || el.offsetHeight > 0)) return true;
+        if (typeof el.getBoundingClientRect === 'function') {
+            const r = el.getBoundingClientRect();
+            if (r && (r.width > 0 || r.height > 0)) return true;
+        }
+        return false;
+    }
+
+    // 当前可见的题卡预览容器。
+    function getActivePreview() {
+        const root = $1(SEL.readerRoot) || document;
+        const previews = $(SEL.exercisePreview, root);
+        if (!previews.length) return null;
+        const visible = previews.filter(isElementRendered);
+        if (!visible.length) return null;
+        // 优先取真正包含题卡的可见预览（防止隐藏副本被先命中）
+        return visible.find(p => $(SEL.exerciseItem, p).length) || visible[0];
+    }
+
+    function findContentItemAncestor(el) {
+        let p = el;
+        while (p) {
+            if (p.classList && p.classList.contains('content-item') &&
+                p.dataset && p.dataset.contentId) return p;
+            p = p.parentElement;
+        }
+        return null;
+    }
+
+    // 当前正在显示的练习内容项。
+    // 【实测 2026-12-28】站内“下一页”只改内存下标，URL 的 contentId 停在进入阅读器时的旧值；
+    // 必须从可见 .unit-exercise-preview 反查最近的 .content-item[data-content-id]，
+    // 否则会一直拿旧 contentId 取题（旧项是阅读页时永远 0 题，从而把听力题整页跳过）。
+    function getActiveExerciseTarget() {
+        const preview = getActivePreview();
+        if (!preview) return null;
+        const ci = findContentItemAncestor(preview);
+        if (!ci || !ci.dataset || !ci.dataset.contentId) return null;
+        const contentId = Number(ci.dataset.contentId);
+        if (!Number.isFinite(contentId) || contentId <= 0) return null;
+        const catalogId = ci.dataset.catalogId ? Number(ci.dataset.catalogId) : null;
+        return { contentId, catalogId: Number.isFinite(catalogId) ? catalogId : null };
+    }
+
+    // 没有题卡预览的页面（课程导览/纯阅读/视频说明等）：从当前可见的 content-item 反查。
+    // 同一屏可能同时显示若干 content-item，取最后一个可见项（当前页主体）。
+    function getVisibleContentTarget() {
+        const items = $('.content-item[data-content-id]').filter(isElementRendered);
+        if (!items.length) return null;
+        const ci = items[items.length - 1];
+        const contentId = Number(ci.dataset && ci.dataset.contentId);
+        if (!Number.isFinite(contentId) || contentId <= 0) return null;
+        const catalogId = ci.dataset.catalogId ? Number(ci.dataset.catalogId) : null;
+        return { contentId, catalogId: Number.isFinite(catalogId) ? catalogId : null };
+    }
+
+    // 路由 + 当前可见内容项（取题 / 提交 / 标记完成都用这一份，避免 URL 旧 contentId 串页）
+    function resolveActiveReaderRoute() {
+        const r = parseReaderRoute();
+        if (!r) return null;
+        const t = getActiveExerciseTarget() || getVisibleContentTarget();
+        if (t) return Object.assign({}, r, { contentId: t.contentId, catalogId: t.catalogId || r.catalogId });
+        return r;
+    }
+
     // 取顶层题卡。
     // 【关键】组合题（combined_basic / combined_read_comprehension）的子题同样带
     // `.exercise-item` 类，并以 `data-child-question-id` 标识，**嵌在父题卡片内部**
     // （站点模板：div.exercise-item[data-child-question-id] 位于父题 div.exercise-item 之内）。
     // 若直接 querySelectorAll('.exercise-item') 会把子题一并收进来，导致题卡索引错位、
     // 答案与题目错配。因此必须过滤掉"祖先中已有 .exercise-item"的节点。
+    // 同时只在【当前可见预览】内取卡：其他 content-item 的隐藏预览不能混进来。
     function getExerciseItems() {
-        const root = $1(SEL.readerRoot);
+        const root = getActivePreview() || $1(SEL.readerRoot);
         if (!root) return [];
         let items = $(SEL.exerciseItem, root);
-        if (!items.length) items = $(SEL.exercisePreview + ' ' + SEL.exerciseItem);
+        if (!items.length) items = $(SEL.exercisePreview + ' ' + SEL.exerciseItem, root);
         if (!items.length) return [];
         const top = items.filter(el => {
             let p = el.parentElement;
@@ -486,6 +574,18 @@ function __TSH_NEW_ENGINE__() {
             return true;
         });
         return top.length ? top : items;
+    }
+
+    // 最内层题卡（组合题落在每个子题卡上），用于无 data-* 时的顺序兜底映射。
+    function getLeafExerciseItems() {
+        const root = getActivePreview() || $1(SEL.readerRoot);
+        if (!root) return [];
+        const all = $(SEL.exerciseItem, root);
+        return all.filter(el => !all.some(other => other !== el && (() => {
+            let p = other.parentElement;
+            while (p) { if (p === el) return true; p = p.parentElement; }
+            return false;
+        })()));
     }
 
     // ============================================================================
@@ -520,6 +620,50 @@ function __TSH_NEW_ENGINE__() {
             !!$1('.oral-brief-course-do, .listen-repeat-view, .role-play-course-container, .avatar-view-container', el);
     }
 
+    // 展平组合题：真正需要作答 / 判分 / 提交的是叶子题目，父题只充当容器。
+    function flattenQuestions(list) {
+        const out = [];
+        (list || []).forEach(q => {
+            if (!q) return;
+            if (q.children && q.children.length) out.push(...flattenQuestions(q.children));
+            else out.push(q);
+        });
+        return out;
+    }
+
+    // 是否属于「必须真人麦克风录音」的题型。
+    //
+    // 【2026-12-28 实测修正】判断依据必须是接口题目字段，不是整张卡片的 DOM 标记：
+    //   - 听说类客观题（例如 judge_advanced / combined_basic / fill_base）可能带音频、
+    //     带 listen 相关容器，但它们 obSub='ob'，服务端照常判分，应当正常作答；
+    //   - 只有 oral_* 且没有客观证据（obSub='ob' / 已返回 answerStatus 1|2|3）的叶子题
+    //     才归为必须真人录音的题。
+    function isMicOnlyQuestion(q) {
+        if (!q) return false;
+        if (q.children && q.children.length) return false;      // 组合题按叶子分别判定
+        if (!isSpeechType(q.type)) return false;
+        if (gradedKindOf(q) === 'objective') return false;     // 服务端已判分 → 客观题
+        if (String(q.obSub || '').toLowerCase() === 'ob') return false;
+        return true;
+    }
+
+    // 题目 → 当前可见预览里的题卡。
+    function findCardForQuestion(q) {
+        if (!q) return null;
+        const root = getActivePreview() || $1(SEL.readerRoot) || document;
+        const id = Number(q.id);
+        if (Number.isFinite(id) && root.querySelector) {
+            const byChild = root.querySelector('[data-child-question-id="' + id + '"]');
+            if (byChild) return byChild;
+            const byTop = root.querySelector('[data-question-id="' + id + '"]');
+            if (byTop) return byTop;
+        }
+        const leaves = flattenQuestions((currentResp && currentResp.questionVOList) || []);
+        const idx = leaves.findIndex(x => Number(x.id) === id);
+        const cards = getLeafExerciseItems();
+        return idx >= 0 ? (cards[idx] || null) : null;
+    }
+
     // 读取卡片内的选项元素
     // 【登录态实测修正】线上选择题里 .option-line 命中数为 0，
     // 真正的选项容器是 antd 的 .ant-radio-wrapper / .ant-checkbox-wrapper；
@@ -538,8 +682,14 @@ function __TSH_NEW_ENGINE__() {
         if (!optEl) return false;
         const input = $1('input', optEl);
         if (input && !input.disabled) {
+            const kind = String(input.type || input.getAttribute('type') || '').toLowerCase();
+            // 单选再点已选项是无害的；多选 checkbox 则绝不能“点 label + 点 input”各一次：
+            // 那会勾选后立刻取消，表现为多选题怎么填都只剩第一项。
+            if (kind === 'checkbox' || kind === 'radio') {
+                if (!input.checked) { try { input.click(); } catch (e) {} }
+                return true;
+            }
             clickSeq(optEl);
-            // antd 受控组件：直接点 input 更可靠
             try { input.click(); } catch (e) {}
             return true;
         }
@@ -641,8 +791,12 @@ function __TSH_NEW_ENGINE__() {
             const out = v.map(x => {
                 if (!x || typeof x !== 'object') return String(x == null ? '' : x);
                 const sa = String(x.standardAnswer == null ? '' : x.standardAnswer).trim();
-                if (sa) return sa;
                 const vals = String(x.val == null ? '' : x.val).split(';').map(t => t.trim()).filter(Boolean);
+                // 【实测】val 是判分可接受的答案集合（分号分隔）；standardAnswer 常把多个
+                // 可接受答案用 "/" 拼成展示串（如 "isn't studying/is playing basketball"），
+                // 原样填回会被判错。有多个候选时取 val 的第一个候选。
+                if (vals.length > 1) return vals[0];
+                if (sa && !ANSWER_VARIES_RE.test(sa)) return sa;
                 return vals[0] || '';
             });
             // 全部为空、或出现"答案多样"提示 → 无法自动作答
@@ -652,8 +806,9 @@ function __TSH_NEW_ENGINE__() {
         }
         if (v && typeof v === 'object') {
             const sa = String(v.standardAnswer == null ? '' : v.standardAnswer).trim();
-            if (sa) return ANSWER_VARIES_RE.test(sa) ? null : sa;
             const vals = String(v.val == null ? '' : v.val).split(';').map(t => t.trim()).filter(Boolean);
+            if (vals.length > 1) return vals[0];
+            if (sa) return ANSWER_VARIES_RE.test(sa) ? null : sa;
             return vals[0] || null;
         }
         return v == null ? null : String(v);
@@ -678,17 +833,20 @@ function __TSH_NEW_ENGINE__() {
     // https://api.deepseek.com/anthropic 与 CommandCode 的 /provider/v1（其模型只接受 Messages）。
     // 【实测】CommandCode 对 /chat/completions 会直接报
     //   Model "…" must be called via /provider/v1/messages (Anthropic Messages shape).
-    function aiFormat() {
-        const f = aiConfig.format;
+    function aiFormat(cfg) {
+        cfg = cfg || aiConfig;
+        const f = cfg.format;
         if (f === 'anthropic' || f === 'openai') return f;
-        return /anthropic|commandcode/i.test(aiConfig.baseUrl || '') ? 'anthropic' : 'openai';
+        return /anthropic|commandcode|\/messages/i.test(cfg.baseUrl || '') ? 'anthropic' : 'openai';
     }
 
     // 组装端点：baseUrl 末尾已带 /v1 时不重复追加（两种填法都容错）
-    function aiEndpoint() {
-        const base = (aiConfig.baseUrl || '').replace(/\/+$/, '');
+    function aiEndpoint(fmt, cfg) {
+        cfg = cfg || aiConfig;
+        fmt = fmt || aiFormat(cfg);
+        const base = (cfg.baseUrl || '').replace(/\/+$/, '');
         const hasVersion = /\/v\d+$/.test(base);
-        if (aiFormat() === 'anthropic') return base + (hasVersion ? '/messages' : '/v1/messages');
+        if (fmt === 'anthropic') return base + (hasVersion ? '/messages' : '/v1/messages');
         return base + (hasVersion ? '/chat/completions' : '/v1/chat/completions');
     }
 
@@ -700,78 +858,134 @@ function __TSH_NEW_ENGINE__() {
     //   max_tokens=8192  → thinking 5762 字 + 正文正常         ✓
     //   max_tokens=32000 → 正常，但模型思考更久
     // 所以默认给足；可用 aiConfig.maxTokens 覆盖。
-    function aiMaxTokens() {
-        const n = Number(aiConfig.maxTokens);
+    function aiMaxTokens(cfg) {
+        cfg = cfg || aiConfig;
+        const n = Number(cfg.maxTokens);
         if (Number.isFinite(n) && n >= 1024) return Math.floor(n);
         return 16384;
     }
 
+    let lastAiError = '';
+
+    // 通过 Tampermonkey 的 GM_xmlhttpRequest 发请求：可绕过网页 HTTPS → 内网 HTTP 的
+    // mixed-content 拦截和 CORS；没有该 API 的测试环境回退到 fetch。
+    function aiHttpPost(url, headers, body, timeoutMs) {
+        return new Promise((resolve, reject) => {
+            if (typeof GM_xmlhttpRequest === 'function') {
+                GM_xmlhttpRequest({
+                    method: 'POST', url, headers, data: body, timeout: timeoutMs,
+                    onload: r => resolve({ status: r.status, ok: r.status >= 200 && r.status < 300, text: String(r.responseText || '') }),
+                    onerror: e => reject(new Error('网络错误' + (e && e.error ? '：' + e.error : ''))),
+                    ontimeout: () => reject(new Error('请求超时（' + Math.round(timeoutMs / 1000) + 's）'))
+                });
+                return;
+            }
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+            fetch(url, { method: 'POST', headers, body, signal: ctrl.signal })
+                .then(async resp => {
+                    const text = await resp.text();
+                    resolve({ status: resp.status, ok: resp.ok, text });
+                })
+                .catch(e => reject(new Error(e && e.name === 'AbortError' ? '请求超时' : ('网络错误：' + (e && e.message ? e.message : e)))))
+                .finally(() => clearTimeout(timer));
+        });
+    }
+
+    function aiRequestBody(fmt, cfg, prompt, maxTokens) {
+        if (fmt === 'anthropic') {
+            const body = {
+                model: cfg.model, max_tokens: maxTokens, temperature: 0.1,
+                messages: [{ role: 'user', content: prompt }]
+            };
+            if (cfg.thinking === 'off') body.thinking = { type: 'disabled' };
+            return body;
+        }
+        return {
+            model: cfg.model, messages: [{ role: 'user', content: prompt }],
+            temperature: 0.1, max_tokens: maxTokens
+        };
+    }
+
+    function aiParseText(fmt, data) {
+        if (fmt === 'anthropic') {
+            if (typeof data.content === 'string') return data.content.trim();
+            if (Array.isArray(data.content)) {
+                return data.content.filter(x => x && x.type === 'text').map(x => x.text || '').join('').trim();
+            }
+            return '';
+        }
+        const msg = data && data.choices && data.choices[0] && data.choices[0].message;
+        let c = msg ? msg.content : (data && data.output_text) || '';
+        if (Array.isArray(c)) c = c.map(x => typeof x === 'string' ? x : (x && (x.text || x.content)) || '').join('');
+        return typeof c === 'string' ? c.trim() : '';
+    }
+
+    async function aiCallOnce(fmt, cfg, prompt, maxTokens, timeoutMs) {
+        const url = aiEndpoint(fmt, cfg);
+        const key = cfg.apiKey || '';
+        const headers = fmt === 'anthropic'
+            ? { 'Content-Type': 'application/json', 'x-api-key': key, 'Authorization': 'Bearer ' + key, 'anthropic-version': '2023-06-01' }
+            : { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key };
+        const body = JSON.stringify(aiRequestBody(fmt, cfg, prompt, maxTokens));
+        try {
+            const r = await aiHttpPost(url, headers, body, timeoutMs || 90000);
+            let data = null;
+            try { data = JSON.parse(r.text || '{}'); } catch (e) {}
+            if (!r.ok) {
+                const msg = data && (data.error && (data.error.message || data.error) || data.message) || String(r.text || '').slice(0, 200);
+                return { ok: false, status: r.status, error: 'HTTP ' + r.status + ': ' + String(msg).slice(0, 240) };
+            }
+            const text = aiParseText(fmt, data || {});
+            if (!text) return { ok: false, status: r.status, error: '模型返回无正文（可能是 max_tokens 太小或响应格式不兼容）' };
+            return { ok: true, status: r.status, text };
+        } catch (e) {
+            return { ok: false, status: 0, error: e && e.message ? e.message : String(e) };
+        }
+    }
+
+    function aiShouldTryAlternate(r) {
+        if (!r || r.ok) return false;
+        if ([400, 404, 405, 415, 422].includes(Number(r.status))) return true;
+        return /messages|chat\/completions|shape|format|unsupported|not found/i.test(r.error || '');
+    }
+
+    // 实际答题：按配置格式请求，格式不兼容时自动尝试另一种协议。
     async function aiAsk(prompt) {
         if (!aiEnabled()) return null;
-        const fmt = aiFormat();
-        const url = aiEndpoint();
-        const ctrl = new AbortController();
-        // 超时要给足：推理模型会先写很长的思维链，实测单次可达 15s 以上，
-        // 25s 会在复杂题上误判为超时。
-        const timer = setTimeout(() => ctrl.abort(), 90000);
-        try {
-            let headers, body;
-            if (fmt === 'anthropic') {
-                // Anthropic Messages：鉴权用 x-api-key，另需 anthropic-version
-                headers = {
-                    'Content-Type': 'application/json',
-                    'x-api-key': aiConfig.apiKey,
-                    'anthropic-version': '2023-06-01'
-                };
-                body = {
-                    model: aiConfig.model,
-                    max_tokens: aiMaxTokens(),
-                    temperature: 0.1,
-                    messages: [{ role: 'user', content: prompt }]
-                };
-                // 【实测】不要禁用思维链。
-                // deepseek-flash 等推理模型会先输出很长的 thinking；禁用后虽然快（0.9s），
-                // 但答案质量明显下降（把整句当答案，而非题目要的词/短语）。
-                // 正确做法是**给足输出额度**让思维链自然跑完。
-                // 至于「额度被思维链吃光导致无正文」：那是额度不足所致，
-                // 实测 4096 时 thinking 17271 字把额度耗尽、text 为空；
-                // 8192 起即正常产出，故默认取更大的值（见 aiMaxTokens()）。
-                if (aiConfig.thinking === 'off') body.thinking = { type: 'disabled' };
-            } else {
-                headers = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + aiConfig.apiKey };
-                body = {
-                    model: aiConfig.model,
-                    messages: [{ role: 'user', content: prompt }],
-                    temperature: 0.1,
-                    max_tokens: aiMaxTokens()
-                };
-            }
-            const resp = await fetch(url, { method: 'POST', headers: headers, body: JSON.stringify(body), signal: ctrl.signal });
-            if (!resp.ok) {
-                let detail = '';
-                try { detail = (await resp.text()).slice(0, 160); } catch (e) {}
-                throw new Error('HTTP ' + resp.status + (detail ? ' ' + detail : ''));
-            }
-            const data = await resp.json();
-            let c = '';
-            if (fmt === 'anthropic') {
-                // 只取 text 块；thinking 块不是答案正文
-                c = Array.isArray(data && data.content)
-                    ? data.content.filter(x => x && x.type === 'text').map(x => x.text || '').join('')
-                    : '';
-                if (!c.trim()) {
-                    const kinds = Array.isArray(data && data.content) ? data.content.map(x => x && x.type) : [];
-                    log('AI 无正文输出', 'stop=' + (data && data.stop_reason), 'blocks=' + JSON.stringify(kinds));
-                    return null;
-                }
-            } else {
-                c = data && data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : '';
-            }
-            return typeof c === 'string' && c.trim() ? c.trim() : null;
-        } catch (e) {
-            status('AI 请求失败（' + (e.name === 'AbortError' ? '超时' : '网络') + '）');
-            return null;
-        } finally { clearTimeout(timer); }
+        const firstFmt = aiFormat();
+        const order = firstFmt === 'anthropic' ? ['anthropic', 'openai'] : ['openai', 'anthropic'];
+        const errors = [];
+        for (let i = 0; i < order.length; i++) {
+            const fmt = order[i];
+            const r = await aiCallOnce(fmt, aiConfig, prompt, aiMaxTokens(), 90000);
+            if (r.ok) { lastAiError = ''; return r.text; }
+            errors.push(fmt + ' → ' + r.error);
+            if (i === 0 && !aiShouldTryAlternate(r)) break;
+        }
+        lastAiError = errors.join('；');
+        status('AI 请求失败：' + lastAiError.slice(0, 160));
+        return null;
+    }
+
+    // 设置面板的“测试模型连接”：用当前输入框内容试请求一次，自动探测 OpenAI/Anthropic 协议。
+    async function testAiConnection(cfg) {
+        cfg = Object.assign({}, aiConfig, cfg || {});
+        if (!cfg.baseUrl || !cfg.apiKey || !cfg.model) {
+            return { ok: false, message: '缺少 Base URL、API Key 或模型名' };
+        }
+        const first = aiFormat(cfg);
+        const order = first === 'anthropic' ? ['anthropic', 'openai'] : ['openai', 'anthropic'];
+        const errors = [];
+        for (let i = 0; i < order.length; i++) {
+            const fmt = order[i];
+            const t0 = Date.now();
+            const r = await aiCallOnce(fmt, cfg, '这是一次连接测试。请只回复两个字：正常', 2048, 25000);
+            if (r.ok) return { ok: true, format: fmt, ms: Date.now() - t0, reply: r.text.slice(0, 80) };
+            errors.push(fmt + ' → ' + r.error);
+            if (i === 0 && !aiShouldTryAlternate(r)) break;
+        }
+        return { ok: false, message: errors.join('；').slice(0, 400) };
     }
 
     // ---- AI 补答 ----
@@ -988,32 +1202,34 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 对给定题目逐题调用 AI 并写入 DOM
-    async function fillByAI(questions) {
-        const items = getExerciseItems();
-        const list = (currentResp && currentResp.questionVOList) || [];
-        if (!items.length || !questions.length) return { filled: 0, total: questions.length, failed: [] };
+    async function fillByAI(questions, epoch) {
+        if (epoch === undefined) epoch = runEpoch;
+        const leaves = flattenQuestions(questions || []);
+        if (!leaves.length) return { filled: 0, total: 0, failed: [] };
 
         let filled = 0;
         const failed = [];
-        for (const q of questions) {
-            const card = items.find(c => c.dataset && Number(c.dataset.questionId) === Number(q.id))
-                || items[list.findIndex(x => Number(x.id) === Number(q.id))];
+        for (const q of leaves) {
+            if (!isEpochAlive(epoch)) break;
+            if (isMicOnlyQuestion(q)) continue;
+            const card = findCardForQuestion(q);
             if (!card) { failed.push(q.type + '#' + q.id + '（未找到题卡）'); continue; }
 
             const prompt = buildAIPrompt(q);
             if (!prompt) { failed.push(q.type + '#' + q.id + '（题型暂未支持）'); continue; }
 
             const reply = await aiAsk(prompt);
+            if (!isEpochAlive(epoch)) break;
             if (!reply) { failed.push(q.type + '#' + q.id + '（AI 无响应）'); continue; }
 
             const value = aiAnswerToValue(reply, q);
             if (value === null) { failed.push(q.type + '#' + q.id + '（答案解析失败）'); continue; }
 
-            const ok = applyAnswer(card, q.type, value);
+            const ok = await applyAnswer(card, q.type, value);
             if (ok) { markAnswered(q, value, card); filled++; } else failed.push(q.type + '#' + q.id + '（写入失败）');
             await sleep(rnd(400, 900));   // 控制节奏，避免触发站点限流
         }
-        return { filled, total: questions.length, failed };
+        return { filled, total: leaves.length, failed };
     }
 
     // ============================================================================
@@ -1027,7 +1243,8 @@ function __TSH_NEW_ENGINE__() {
     // 因此 URL 变化**不能**作为翻页判据，只能靠页面内容签名与分页计数文本。
     //
     // 另：右按钮在下一条目 lock 为真时 `disabled`（闯关模式未达标），此时视为无法前进。
-    async function clickPagination(dir) {
+    async function clickPagination(dir, epoch) {
+        if (epoch !== undefined && !isEpochAlive(epoch)) return false;
         const btns = $(SEL.paginationBtn);
         if (!btns.length) return false;
 
@@ -1052,6 +1269,7 @@ function __TSH_NEW_ENGINE__() {
 
         for (let i = 0; i < 30; i++) {
             await sleep(200);
+            if (epoch !== undefined && !isEpochAlive(epoch)) return false;
             // 判据 1：分页计数文本变化（如 "3/42" → "4/42"）—— 最直接、最可靠
             const c = paginationCounter();
             if (c && c !== beforeCounter) return true;
@@ -1153,10 +1371,12 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 拉取当前章节题目（含标准答案）
-    async function loadCurrentExercise() {
-        const r = parseReaderRoute();
+    async function loadCurrentExercise(epoch) {
+        if (epoch !== undefined && !isEpochAlive(epoch)) return null;
+        const r = resolveActiveReaderRoute();
         if (!r || !r.contentId) return null;
         const resp = await apiGetExercise(r.contentId, r.contentType, r.bizId, null);
+        if (epoch !== undefined && !isEpochAlive(epoch)) return null;
         if (!resp || resp.code !== 200 || !resp.data) {
             status('取题失败：' + (resp && resp.message ? resp.message : '未知错误'));
             return null;
@@ -1179,7 +1399,7 @@ function __TSH_NEW_ENGINE__() {
     function hasUserAnswer(q) {
         if (!q) return false;
         if (q.children && q.children.length) {
-            return q.children.some(hasUserAnswer);
+            return q.children.every(hasUserAnswer);
         }
         const type = q.type;
         const raw = (q.doRecord !== undefined && q.doRecord !== null && q.doRecord !== '')
@@ -1212,33 +1432,48 @@ function __TSH_NEW_ENGINE__() {
         return true;
     }
 
-    // 用标准答案填充当前页面所有题卡
-    async function fillByAnswerMap() {
-        const items = getExerciseItems();
-        if (!items.length) return { filled: 0, total: 0 };
-        if (!lastAnswerMap.size) return { filled: 0, total: items.length };
+    // 用标准答案填充当前页面所有【叶子题卡】（组合题逐个子题填）。
+    // 必须真人录音的 oral_* 叶子题直接跳过，不影响同页的听力客观题。
+    async function fillByAnswerMap(epoch) {
+        if (epoch === undefined) epoch = runEpoch;
+        const leaves = flattenQuestions((currentResp && currentResp.questionVOList) || []);
+        if (!leaves.length) return { filled: 0, total: 0 };
+        if (!lastAnswerMap.size) return { filled: 0, total: leaves.length };
 
-        const list = (currentResp && currentResp.questionVOList) || [];
         let filled = 0;
-
-        for (let i = 0; i < items.length; i++) {
-            const card = items[i];
-            const q = list[i] || list.find(x => Number(x.id) === Number(card.dataset.questionId));
-            if (!q) continue;
+        for (const q of leaves) {
+            if (!isEpochAlive(epoch)) break;
+            if (isMicOnlyQuestion(q)) continue;
+            const card = findCardForQuestion(q);
+            if (!card) continue;
 
             const type = q.type || detectType(card);
             const ans = lastAnswerMap.get(Number(q.id));
             if (!ans || ans.answer === undefined || ans.answer === null || ans.answer === '') continue;
 
             // 填空类的答案是结构化数组，需要摊平；"答案多样"的主观填空返回 null 跳过
-            const value = AI_FILL_TYPES.has(type) ? normalizeFillAnswer(ans.answer) : decodeAnswer(ans.answer, type);
+            let rawAns = ans.answer;
+            if (type === TYPE.FILL_IMAGE) {
+                // fill_image 的 answer 每项带 idx（图片/空位 id），可能不按题面顺序返回。
+                // 先按 extension 的 idx 顺序重排，再摊平成每个输入框的值。
+                let arr = rawAns;
+                if (typeof arr === 'string') { try { arr = JSON.parse(arr); } catch (e) {} }
+                const ext = getCardExtension(card);
+                const order = Array.isArray(ext) ? ext : (ext && Array.isArray(ext.topic) ? ext.topic : null);
+                if (Array.isArray(arr) && Array.isArray(order) && arr.some(x => x && x.idx)) {
+                    const byIdx = new Map();
+                    arr.forEach(x => { if (x && x.idx !== undefined) byIdx.set(String(x.idx), x); });
+                    rawAns = order.map(t => byIdx.get(String(t.idx))).filter(Boolean);
+                }
+            }
+            const value = AI_FILL_TYPES.has(type) ? normalizeFillAnswer(rawAns) : decodeAnswer(ans.answer, type);
             if (value === null || value === undefined) continue;
 
-            const ok = applyAnswer(card, type, value);
+            const ok = await applyAnswer(card, type, value);
             if (ok) { markAnswered(q, value, card); filled++; }
             await sleep(rnd(120, 260));
         }
-        return { filled, total: items.length };
+        return { filled, total: leaves.length };
     }
 
     // 按题型把答案写入 DOM
@@ -1458,7 +1693,160 @@ function __TSH_NEW_ENGINE__() {
         return true;
     }
 
+    // judge_advanced 的服务端 answer/userAnswer 是 [{idx:<topic.idx>, answer:<option.idx>}]
+    // （userAnswer 还可能夹带 answerStatus）。必须按 topic.idx 对齐回每行，不能假设数组顺序。
+    // 返回按 topic 顺序排列的纯 option.idx 数组，供页面回填。
+    function plainJudgeHighAnswer(raw, ext) {
+        let v = raw;
+        if (typeof v === 'string') {
+            try { v = JSON.parse(v); } catch (e) { return v; }
+        }
+        if (!Array.isArray(v)) return v;
+        const topics = ext && Array.isArray(ext.topic) ? ext.topic : [];
+        const hasIdx = v.some(x => x && typeof x === 'object' && x.idx !== undefined && x.idx !== null);
+        if (hasIdx && topics.length) {
+            const byIdx = new Map();
+            v.forEach(x => {
+                if (x && typeof x === 'object' && x.idx !== undefined && x.idx !== null) {
+                    byIdx.set(String(x.idx), x.answer !== undefined ? x.answer : x.val);
+                }
+            });
+            return topics.map(t => byIdx.has(String(t.idx)) ? byIdx.get(String(t.idx)) : '');
+        }
+        return v.map(x => {
+            if (x && typeof x === 'object') {
+                if (x.answer !== undefined && x.answer !== null && x.answer !== '') return x.answer;
+                if (x.idx !== undefined && x.idx !== null) return x.idx;
+                if (x.val !== undefined && x.val !== null) return x.val;
+            }
+            return x;
+        });
+    }
+
+    // 直接调接口重提 judge_advanced 时的线格式：按 topic 顺序构造 [{idx, answer}]。
+    function judgeHighSubmitValue(q, raw) {
+        const ext = parseExtension(q);
+        const vals = plainJudgeHighAnswer(raw, ext);
+        const arr = Array.isArray(vals) ? vals : [vals];
+        const topics = ext && Array.isArray(ext.topic) ? ext.topic : [];
+        if (topics.length) {
+            return JSON.stringify(topics.map((t, i) => ({
+                idx: t.idx,
+                answer: arr[i] === undefined || arr[i] === null ? '' : arr[i]
+            })));
+        }
+        return JSON.stringify(arr);
+    }
+
+    // 多选题（antd CheckboxGroup + Vue 受控）：必须逐项点击，并在每次点击后让 Vue 完成
+    // 一次渲染/状态合并。同步循环连续 input.click() 时，每次 change 读到的还是上一帧的
+    // value，后一次会覆盖前一次，最终只剩最后一个选项（实测页面只留下 L）。
+    async function applyMultipleAnswer(card, value) {
+        const idxs = resolveOptionIndexes(card, value);
+        if (!idxs.length) return false;
+        const want = new Set(idxs);
+        const total = getOptions(card).length;
+        let any = false;
+        for (let i = 0; i < total; i++) {
+            const opts = getOptions(card);       // 每轮重取：Vue 更新后可能替换/重排节点
+            const opt = opts[i];
+            if (!opt) continue;
+            const selected = want.has(i);
+            const input = $1('input', opt);
+            if (input) {
+                if (input.disabled) continue;
+                const kind = String(input.type || input.getAttribute('type') || '').toLowerCase();
+                if (kind === 'checkbox') {
+                    if (!!input.checked !== selected) {
+                        try { input.click(); } catch (e) {}
+                        any = true;
+                        await sleep(rnd(70, 130));   // 等 Vue 刷新响应式 value，再做下一项
+                    } else if (selected) {
+                        any = true;
+                    }
+                    continue;
+                }
+            }
+            if (selected && selectOption(opt)) {
+                any = true;
+                await sleep(rnd(70, 130));
+            }
+        }
+        return any;
+    }
+
+    // matching_imagedropdown / matching_paragraphdropdown：
+    // 服务端线格式是 [{idx:<topic.idx>, answer:<option.idx>}, ...]；DOM 是多个 ant-select。
+    // 展开下拉后必须等弹层渲染，再按 option.idx 在 extension.option 里的顺序点对应项。
+    async function applyDropdownAnswer(card, value) {
+        const selects = $('.ant-select', card);
+        if (!selects.length) return false;
+        let arr = value;
+        if (typeof arr === 'string') { try { arr = JSON.parse(arr); } catch (e) { arr = [arr]; } }
+        if (!Array.isArray(arr)) arr = [arr];
+        const ext = getCardExtension(card) || {};
+        const options = Array.isArray(ext.option) ? ext.option : [];
+        const topics = Array.isArray(ext.topic) ? ext.topic : [];
+        const byTopic = new Map();
+        arr.forEach(x => {
+            if (x && typeof x === 'object' && x.idx !== undefined) byTopic.set(String(x.idx), x.answer);
+        });
+        let any = false;
+        for (let i = 0; i < selects.length; i++) {
+            const topicIdx = topics[i] && topics[i].idx !== undefined ? String(topics[i].idx) : null;
+            let raw = topicIdx && byTopic.has(topicIdx) ? byTopic.get(topicIdx)
+                : (arr[i] && typeof arr[i] === 'object' ? arr[i].answer : arr[i]);
+            if (raw === undefined || raw === null || raw === '') continue;
+            let optionIndex = options.findIndex(o => String(o.idx) === String(raw));
+            if (optionIndex < 0) {
+                const wantText = String(raw).trim();
+                optionIndex = options.findIndex(o => htmlToText(o.text || '') === wantText);
+            }
+            if (optionIndex < 0 && /^\d+$/.test(String(raw))) {
+                const n = Number(raw);
+                if (n >= 0 && n < options.length) optionIndex = n;
+            }
+            if (optionIndex < 0) continue;
+
+            const sel = selects[i];
+            const selector = sel.querySelector('.ant-select-selector') || sel;
+            const mouse = { bubbles: true, cancelable: true, button: 0 };
+            selector.dispatchEvent(new MouseEvent('mousedown', mouse));
+            selector.dispatchEvent(new MouseEvent('click', mouse));
+            await sleep(rnd(180, 260));
+            const dds = Array.from(document.querySelectorAll('.ant-select-dropdown'))
+                .filter(d => !String(d.className || '').includes('hidden'));
+            const dd = dds[dds.length - 1];
+            const domOptions = dd ? Array.from(dd.querySelectorAll('.ant-select-item-option')) : [];
+            const opt = domOptions[optionIndex] || (domOptions.length === 1 ? domOptions[0] : null);
+            if (opt) {
+                opt.click();
+                any = true;
+                await sleep(rnd(220, 320));
+            }
+        }
+        return any;
+    }
+
+    // 下拉匹配题首次没有标准答案：每个下拉先选第一项作为一次可提交占位。
+    async function fillDropdownPlaceholder(card, q) {
+        const ext = getCardExtension(card) || parseExtension(q) || {};
+        const options = Array.isArray(ext.option) ? ext.option : [];
+        const topics = Array.isArray(ext.topic) ? ext.topic : [];
+        const selects = $('.ant-select', card);
+        if (!options.length || !selects.length) return null;
+        const first = String(options[0].idx);
+        const value = [];
+        for (let i = 0; i < selects.length; i++) {
+            const idx = topics[i] && topics[i].idx !== undefined ? topics[i].idx : String(i);
+            value.push({ idx: String(idx), answer: first });
+        }
+        const ok = await applyDropdownAnswer(card, value);
+        return ok ? value : null;
+    }
+
     // 按题型把答案写入 DOM
+    // 注意：choice_multiple 返回 Promise（需要逐项等待 Vue 更新）；其余题型仍同步返回 boolean。
     function applyAnswer(card, type, value) {
         try {
             switch (type) {
@@ -1470,7 +1858,8 @@ function __TSH_NEW_ENGINE__() {
                 }
                 case TYPE.JUDGE_HIGH: {
                     // 多小题判断：doRecord 是数组（每子题一个答案），不是裸标量
-                    const arr = Array.isArray(value) ? value : [value];
+                    const normalized = plainJudgeHighAnswer(value, getCardExtension(card));
+                    const arr = Array.isArray(normalized) ? normalized : [normalized];
                     const rows = $('.judge-option-item', card);
                     if (!rows.length) return false;
                     let any = false;
@@ -1485,12 +1874,7 @@ function __TSH_NEW_ENGINE__() {
                     return any;
                 }
                 case TYPE.MULTIPLE: {
-                    const idxs = resolveOptionIndexes(card, value);
-                    if (!idxs.length) return false;
-                    const opts = getOptions(card);
-                    let any = false;
-                    for (const i of idxs) { if (selectOption(opts[i])) any = true; }
-                    return any;
+                    return applyMultipleAnswer(card, value);
                 }
                 case TYPE.FILL:
                 case TYPE.FILL_DIALOG:
@@ -1512,16 +1896,7 @@ function __TSH_NEW_ENGINE__() {
                 }
                 case TYPE.DROP_PARA:
                 case TYPE.DROP_IMG: {
-                    const selects = $('.ant-select', card);
-                    if (!selects.length) return false;
-                    const arr = Array.isArray(value) ? value : [value];
-                    selects.forEach((sel, i) => {
-                        if (arr[i] === undefined) return;
-                        clickSeq(sel);
-                        const opt = $('.ant-select-item-option')[Number(arr[i]) - 1] || $('.ant-select-item-option')[0];
-                        if (opt) clickSeq(opt);
-                    });
-                    return true;
+                    return applyDropdownAnswer(card, value);
                 }
                 case TYPE.WRITING:
                 case TYPE.TRANSLATE:
@@ -1558,7 +1933,10 @@ function __TSH_NEW_ENGINE__() {
 
     // 点击提交按钮（antd a-button，文案 Submit）
     function findSubmitButton() {
-        const btns = $('button.ant-btn, button', $1(SEL.exercisePreview) || document);
+        // 必须限定在当前可见预览：页面里保留着前几页的隐藏预览，
+        // 它们的 Submit/Retry 按钮不能拿来操作当前题。
+        const scope = getActivePreview() || $1(SEL.readerRoot) || document;
+        const btns = $('button.ant-btn, button', scope);
         for (const b of btns) {
             const t = (b.textContent || '').trim();
             if (/^Submit$/i.test(t) || /^提交$/.test(t)) return b;
@@ -1566,7 +1944,8 @@ function __TSH_NEW_ENGINE__() {
         return null;
     }
     function findRetryButton() {
-        const btns = $('button.ant-btn, button', $1(SEL.exercisePreview) || document);
+        const scope = getActivePreview() || $1(SEL.readerRoot) || document;
+        const btns = $('button.ant-btn, button', scope);
         for (const b of btns) {
             const t = (b.textContent || '').trim();
             if (/^Retry$/i.test(t) || /^重做$/.test(t)) return b;
@@ -1574,52 +1953,80 @@ function __TSH_NEW_ENGINE__() {
         return null;
     }
 
-    // 提交：优先走页面真实按钮（保证站点状态机同步），失败则回退到直接调接口
-    async function submitAnswers() {
+    // 提交：优先走页面真实按钮（保证站点状态机同步），失败则回退到直接调接口。
+    // 若同页含必须真人录音的口写题，页面按钮会被“请完成所有习题”硬门禁拦住：
+    // 此时跳过录音题，只把客观叶子的作答直接提交给服务端，让听力/选择题照常判分。
+    async function submitAnswers(epoch) {
+        if (epoch === undefined) epoch = runEpoch;
+        if (!isEpochAlive(epoch)) return false;
+        const leaves = flattenQuestions((currentResp && currentResp.questionVOList) || []);
+        const micOnly = leaves.filter(isMicOnlyQuestion);
+        const answerable = leaves.filter(q => !isMicOnlyQuestion(q));
+        if (!answerable.length) return false;
+
         const btn = findSubmitButton();
-        if (btn && !btn.disabled) {
+        if (!micOnly.length && btn && !btn.disabled) {
             clickSeq(btn);
-            await sleep(rnd(900, 1500));
-            return true;
+            await sleep(rnd(1200, 1800));
+            if (!isEpochAlive(epoch)) return false;
+            const after = findSubmitButton();
+            // 点击后正常会变成 Retry（Submit 消失）。按钮仍是 Submit 说明前端门禁
+            // 没接受这次填写（典型：Vue 受控文本框没 emit doRecordChange），
+            // 此时不能假装成功，否则下一轮会再次 AI 填写、无限循环，继续走接口兜底。
+            if (!after || after.disabled) return true;
+            log('页面提交按钮未生效（仍为 Submit），改用接口直接提交');
         }
-        // 无按钮（可能未答完/已提交）：尝试直接调接口
-        const r = parseReaderRoute();
-        if (!r || !r.contentId || !currentResp) return false;
-        const qs = currentResp.questionVOList || [];
-        if (!qs.length) return false;
+        // 无按钮 / 同页有必须跳过的录音题：直接调接口（只带可作答的客观叶子）
+        const r = resolveActiveReaderRoute();
+        if (!r || !r.contentId || !r.catalogId || !currentResp) return false;
+        if (!isEpochAlive(epoch)) return false;
         const map = new Map();
-        // 优先取 questionVOList 上的 doRecord（包含刚刚填充的作答），再退回 answerItem。
+        // 优先取叶子题上的 doRecord（包含刚填充的作答），再退回 answerItem。
         // 顺序不能反 —— 否则刚填的内容会被服务端的旧值盖掉。
-        (currentResp.questionVOList || []).forEach(q => {
+        answerable.forEach(q => {
             const id = Number(q.id);
+            let raw;
             if (q.doRecord !== undefined && q.doRecord !== null && q.doRecord !== '') {
-                map.set(id, q.doRecord);
-                return;
+                raw = q.doRecord;
+            } else {
+                const it = (currentResp.questionAnswerItemVOList || []).find(x => Number(x.questionId) === id);
+                if (it) raw = it.overWriteUserAnswer || it.userAnswer || it.answer || '';
             }
-            const it = (currentResp.questionAnswerItemVOList || []).find(x => Number(x.questionId) === id);
-            if (it) map.set(id, it.overWriteUserAnswer || it.userAnswer || it.answer || '');
+            if (raw === undefined) return;
+            if (q.type === TYPE.JUDGE_HIGH) {
+                raw = judgeHighSubmitValue(q, raw);
+            }
+            map.set(id, raw);
         });
-        const questionItemList = flattenForSubmit(qs, map);
+        const questionItemList = answerable.map(q => ({
+            questionId: Number(q.id),
+            userAnswer: map.get(Number(q.id)) || ''
+        }));
         const payload = { bizId: r.bizId, contentType: r.contentType, catalogId: r.catalogId, contentId: r.contentId, questionItemList };
         const resp = await apiSubmitAnswer(payload);
+        if (!isEpochAlive(epoch)) return false;
         if (resp && resp.code === 200) {
             currentResp.questionAnswerItemVOList = resp.data || currentResp.questionAnswerItemVOList;
             lastAnswerMap = buildAnswerMap(currentResp);
-            await apiMarkContentDone(r.bizId, r.catalogId, r.contentId);
+            if (!isEpochAlive(epoch)) return false;
+            // 同页含必须真人录音的 oral_* 题时，只提交客观题答案，绝不把整节标记为完成
+            // （否则侧栏会出现“已打勾”，但录音题其实没做）。
+            if (!micOnly.length) await apiMarkContentDone(r.bizId, r.catalogId, r.contentId);
             return true;
         }
         status('提交失败：' + (resp && resp.message ? resp.message : '未知'));
         return false;
     }
 
-    // 展平组合题（复刻站点 le() 行为）
-    function flattenForSubmit(list, answerMap) {
+    // 展平组合题（复刻站点 le() 行为）；predicate 可选，用于只提交部分叶子题。
+    function flattenForSubmit(list, answerMap, predicate) {
         const out = [];
         (list || []).forEach(q => {
             if (q.children && q.children.length) {
-                out.push(...flattenForSubmit(q.children, answerMap));
+                out.push(...flattenForSubmit(q.children, answerMap, predicate));
                 return;
             }
+            if (predicate && !predicate(q)) return;
             out.push({ questionId: Number(q.id), userAnswer: answerMap.get(Number(q.id)) || '' });
         });
         return out;
@@ -1652,6 +2059,19 @@ function __TSH_NEW_ENGINE__() {
                 if (!opts.length) return false;
                 return selectOption(opts[0]);
             }
+            if (type === TYPE.JUDGE_HIGH) {
+                // 多小题判断（judge_advanced）：每个语句选第一个选项，先形成一次可提交的
+                // 占位作答，才能累计次数并拿到服务端下发的标准答案数组。
+                const rows = $('.judge-option-item', card);
+                if (!rows.length) return false;
+                let any = false;
+                rows.forEach(row => {
+                    const opts = $('.ant-radio-wrapper', row).length ? $('.ant-radio-wrapper', row)
+                        : ($('.option-line', row).length ? $('.option-line', row) : $('label', row));
+                    if (opts.length && selectOption(opts[0])) any = true;
+                });
+                return any;
+            }
             if (type === TYPE.FILL || type === TYPE.FILL_DIALOG || type === TYPE.FILL_IMAGE ||
                 type === TYPE.FILL_CLOZE || type === TYPE.FILL_CLOZE_MN) {
                 const blanks = $('.zty-exercise-item-fill-blank-do', card);
@@ -1665,7 +2085,26 @@ function __TSH_NEW_ENGINE__() {
                 if (ta) { fillInput(ta, 'a'); return true; }
                 return false;
             }
-            return false;   // 其余题型（拖拽等）无法用占位通过，交由调用方跳过
+            if (type === TYPE.DRAG_ONE || type === TYPE.DRAG_MANY || type === TYPE.DRAG_FILL) {
+                // 拖拽题首次取题也没有标准答案；必须能填一组“占位配对”并提交，
+                // 才能累计作答次数、让服务端下发标准答案（实测 matching_onetoonedrag）。
+                const ext = getCardExtension(card) || {};
+                let zones = Array.isArray(ext.drag) ? ext.drag : [];
+                let items = Array.isArray(ext.dragged) ? ext.dragged : [];
+                if (!zones.length || !items.length) {
+                    zones = $('.drop-zone-item-wrapper', card).map(z => ({ idx: z.dataset && (z.dataset.idx || z.dataset.dropZoneIdx) }));
+                    items = $('.drag-item', card).map(d => ({ idx: d.dataset && d.dataset.idx }));
+                }
+                zones = zones.filter(z => z && z.idx !== undefined && z.idx !== null && z.idx !== '');
+                items = items.filter(x => x && x.idx !== undefined && x.idx !== null && x.idx !== '');
+                if (!zones.length || !items.length) return false;
+                const value = zones.map((z, i) => {
+                    const itemIdx = String(items[i % items.length].idx);
+                    return { idx: String(z.idx), answer: type === TYPE.DRAG_FILL ? itemIdx : [itemIdx] };
+                });
+                return applyDragAnswer(card, type, value);
+            }
+            return false;   // 其余题型暂不能占位，交由调用方跳过
         } catch (e) {
             return false;
         }
@@ -1678,99 +2117,113 @@ function __TSH_NEW_ENGINE__() {
     // 查看态下题卡没有可写的作答元素，直接填答案会「写入 0 个空」而静默失败，
     // 随后提交的仍是上一轮的旧答案 —— 表现为「拿到了服务端标准答案却拿不到分」。
     // 必须先点 Retry 回到作答态。
-    async function ensureEditableState() {
-        if ($1('.zty-exercise-item-fill-blank-do, .ant-radio-wrapper, .option-content, .drag-drop-container')) {
-            return true;                       // 已有可写作答元素
-        }
+    async function ensureEditableState(epoch) {
+        if (epoch !== undefined && !isEpochAlive(epoch)) return false;
+        const scope = () => getActivePreview() || $1(SEL.readerRoot) || document;
+        const hasEditable = () => !!$1('.zty-exercise-item-fill-blank-do, .ant-radio-wrapper, .ant-checkbox-wrapper, .ant-select, .option-content, .drag-drop-container, textarea, input[type="text"], input[type="number"], input:not([type]), [contenteditable="true"]', scope());
         const retry = findRetryButton();
+        const submit = findSubmitButton();
+        // 【实测状态机】已提交后按钮从 Submit 变 Retry，题卡进入查看态。
+        // 此时拖拽容器/单选框仍在 DOM 里，不能只看“元素存在”就判定可写 —— 有 Retry 且无 Submit 时先点 Retry。
+        if (retry && !retry.disabled && !submit) {
+            clickSeq(retry);
+            await sleep(rnd(1500, 2600));
+            if (epoch !== undefined && !isEpochAlive(epoch)) return false;
+            return hasEditable();
+        }
+        if (hasEditable()) return true;
         if (!retry || retry.disabled) return false;
         clickSeq(retry);
         await sleep(rnd(1500, 2600));
-        return !!$1('.zty-exercise-item-fill-blank-do, .ant-radio-wrapper, .option-content, .drag-drop-container');
+        if (epoch !== undefined && !isEpochAlive(epoch)) return false;
+        return hasEditable();
     }
 
     // 循环：填占位 → 提交 → 重新取题 → 直到服务端下发答案 → 填正确答案 → 再提交一次
-    async function retryUntilAnswer(route, questions, threshold) {
+    async function retryUntilAnswer(route, questions, threshold, epoch) {
+        if (epoch === undefined) epoch = runEpoch;
+        if (!isEpochAlive(epoch)) return false;
         if (!Number.isFinite(threshold)) return false;
         const maxCalls = threshold + 3;
+        // 组合题按叶子题作答/取答案；必须真人录音的 oral_* 叶子题不参与提交门禁。
+        const leaves = flattenQuestions(questions || []).filter(q => !isMicOnlyQuestion(q));
+        if (!leaves.length) return false;
 
         // 先看服务端有没有已经用 answerStatus === -1 表明这些题不由它自动判分。
-        // 若有，试错再多次也拿不到答案，只是白烧提交次数（还可能触发限流）——直接放弃。
         {
             const pre = buildAnswerMap(currentResp);
-            const kinds = questions.map(q => gradedKindOf(pre.get(Number(q.id))));
-            if (kinds.length && kinds.every(k => k === 'subjective')) {
+            const needTrial = leaves.filter(q => {
+                const a = pre.get(Number(q.id));
+                if (gradedKindOf(a) === 'subjective') return false;
+                if (!a && isSubjective(q)) return false;
+                return true;
+            });
+            if (!needTrial.length) {
                 status('这些题服务端不自动判分（answerStatus = -1），试错无法取得答案，跳过轮询');
                 return false;
             }
         }
 
         for (let calls = 0; calls < maxCalls; calls++) {
+            if (!isEpochAlive(epoch)) return false;
             const map = buildAnswerMap(currentResp);
-
-            // 【关键】missing 只能统计「本来就该下发答案」的题 —— 即客观题。
-            //
-            // 主观题（问答/写作/翻译/答案多样的填空）服务端**永不下发** answer
-            // （answerStatus 恒为 -1）。若把它们也算进 missing，那么本节只要含一道
-            // 主观题，`missing` 就永远非空 ——「答案已齐」分支永不进入，
-            // 客观题已经拿到的官方答案也就永远不回填，循环空转到 maxCalls 后返回 false。
-            // 实测（同节 1 客观 + 1 主观）：取题 7 次、提交 6 次、24.6 秒、返回 false；
-            // 而全客观的对照只需要 2 次提交、7 秒、返回 true。
             const expectAnswer = (q) => {
                 const a = map.get(Number(q.id));
-                if (gradedKindOf(a) === 'subjective') return false;   // 行为证据优先
-                if (!a && isSubjective(q)) return false;              // 尚无返回，按标签判断
+                if (gradedKindOf(a) === 'subjective') return false;
+                if (!a && isSubjective(q)) return false;
                 return true;
             };
-
-            // "答案可用"= 有答案，且填空题的答案能真正摊平成每空一项。
-            // 注意：主观填空可能下发 "Answers will vary."，非空但无法作答，
-            // 只看非空会误判为"已齐"从而卡住。
             const usable = (q) => {
                 const a = map.get(Number(q.id));
                 if (!a || !a.answer) return false;
                 if (AI_FILL_TYPES.has(q.type)) return normalizeFillAnswer(a.answer) !== null;
                 return true;
             };
-            const missing = questions.filter(q => expectAnswer(q) && !usable(q));
+            const missing = leaves.filter(q => expectAnswer(q) && !usable(q));
 
             if (!missing.length) {
-                // 答案已齐 → 先回到作答态（查看态下无法写入），再填入并提交
-                if (!(await ensureEditableState())) {
+                // 答案已齐 → 回作答态，回填并提交
+                if (!(await ensureEditableState(epoch))) {
                     log('无法进入作答态，放弃回填');
                     return false;
                 }
-                const r = await fillByAnswerMap();
+                if (!isEpochAlive(epoch)) return false;
+                const r = await fillByAnswerMap(epoch);
                 log('试错取得答案，回填', r);
+                if (!isEpochAlive(epoch)) return false;
                 if (!r.filled) return false;
                 await sleep(rnd(400, 800));
-                if (questions.filter(q => !hasUserAnswer(q)).length) return false;
-                await submitAnswers();
-                return true;
+                if (!isEpochAlive(epoch)) return false;
+                if (leaves.filter(q => !hasUserAnswer(q)).length) return false;
+                await submitAnswers(epoch);
+                return isEpochAlive(epoch);
             }
 
-            // 尚未下发答案 → 只为**真正没作答的**题补占位，然后提交以累计作答次数。
-            //
-            // 【关键】不能对已有作答的题填占位：AI 可能已经答对，占位会把它盖掉。
-            // 只补空位，其余保持原样，这样每轮提交都保住当前最好结果。
-            // 注意：AI 已填满时没有空位可补，但**仍然要提交**才能累计次数，
-            // 因此这里不能用"是否补了占位"作为继续条件。
-            const items = getExerciseItems();
-            questions.forEach((q, i) => {
-                if (hasUserAnswer(q)) return;                    // 已作答（含 AI 刚填的）→ 不动
-                const card = items.find(c => c.dataset && Number(c.dataset.questionId) === Number(q.id)) || items[i];
-                if (card && fillPlaceholder(card, q.type)) markAnswered(q, 'a', card);
-            });
-            if (!items.length) return false;
-            if (questions.some(q => !hasUserAnswer(q))) return false;   // 仍有无法写入的题
+            // 只为真正没作答的叶子题补占位（只补空位，不覆盖 AI/已有作答）
+            for (const q of leaves) {
+                if (hasUserAnswer(q)) continue;
+                const card = findCardForQuestion(q);
+                if (!card) continue;
+                if (q.type === TYPE.DROP_IMG || q.type === TYPE.DROP_PARA) {
+                    const placeholder = await fillDropdownPlaceholder(card, q);
+                    if (placeholder) markAnswered(q, placeholder, card);
+                } else if (fillPlaceholder(card, q.type)) {
+                    markAnswered(q, 'a', card);
+                }
+                if (!isEpochAlive(epoch)) return false;
+            }
+            if (leaves.some(q => !hasUserAnswer(q))) return false;
 
-            await sleep(rnd(600, 1200));                          // 节流：站点无退避，必须自控节奏
-            const ok = await submitAnswers();
+            await sleep(rnd(600, 1200));
+            if (!isEpochAlive(epoch)) return false;
+            const ok = await submitAnswers(epoch);
+            if (!isEpochAlive(epoch)) return false;
             if (!ok) return false;
             status('试错取答案 第 ' + (calls + 1) + '/' + maxCalls + ' 次（服务端在答错 ' + threshold + ' 次后下发答案）');
 
             await sleep(rnd(1600, 2800));
-            if (!(await loadCurrentExercise())) return false;     // 重新取题，看答案是否已下发
+            if (!isEpochAlive(epoch)) return false;
+            if (!(await loadCurrentExercise(epoch))) return false;
         }
         return false;
     }
@@ -1997,6 +2450,16 @@ function __TSH_NEW_ENGINE__() {
         } catch (e) {}
     }
 
+    // 把当前处理完/明确跳过的一个 contentId 记入跨页进度，
+    // 防止站内翻页推进后 autoAdvance 找不到目录边界又跳回同一题。
+    function rememberAutoDone(contentId) {
+        if (!contentId) return;
+        const st = getAutoRun();
+        if (!st || !st.active) return;
+        st.done = Array.from(new Set((st.done || []).concat([String(contentId)])));
+        setAutoRun(st);
+    }
+
     // 当前页面对应的 bizId（课程 id）。
     //
     // 【实测的 URL 形态】
@@ -2063,10 +2526,12 @@ function __TSH_NEW_ENGINE__() {
     }
 
     // 找到下一个待处理的内容项：返回 { catalogId, contentId }，全部完成则返回 null
-    async function findNextTarget(courseId, doneSet) {
+    async function findNextTarget(courseId, doneSet, epoch) {
+        if (epoch !== undefined && !isEpochAlive(epoch)) return null;
         const cat = await api('/course/' + courseId + '/catalog/list/with/progress', {
             params: { user_id: 0, type: 0 }
         });
+        if (epoch !== undefined && !isEpochAlive(epoch)) return null;
         if (!cat || cat.code !== 200) return { error: cat && cat.message ? cat.message : '目录获取失败' };
 
         // 扁平化出「叶子节点」，保持目录顺序
@@ -2088,7 +2553,9 @@ function __TSH_NEW_ENGINE__() {
 
         // 逐个未完成目录找它的内容项，跳过已处理过的 contentId
         for (const node of undone) {
+            if (epoch !== undefined && !isEpochAlive(epoch)) return null;
             const c = await apiGetContent(courseId, node.id, CT.STUDENT_COURSE);
+            if (epoch !== undefined && !isEpochAlive(epoch)) return null;
             if (!c || c.code !== 200) continue;
             const list = Array.isArray(c.data) ? c.data : (c.data && c.data.list) || [];
             const next = list.find(x => x && x.id && !doneSet.has(String(x.id)));
@@ -2105,33 +2572,92 @@ function __TSH_NEW_ENGINE__() {
         location.href = url;
     }
 
+    // 全课程错题扫描（正常未完成内容全部推进完后作为“复查阶段”运行）。
+    // 目录 progress=100 的历史错题 findNextTarget 不会再看，所以这里单独遍历内容项，
+    // 查 questionAnswerItemVOList[].answerStatus：2/3 表示客观题答错。
+    // 用 wrongDone 记录本次自动运行已经检查过的 contentId，避免反复扫描/原地死循环。
+    async function findWrongTarget(courseId, wrongDone, epoch) {
+        const cat = await api('/course/' + courseId + '/catalog/list/with/progress', {
+            params: { user_id: 0, type: 0 }
+        });
+        if (epoch !== undefined && !isEpochAlive(epoch)) return null;
+        if (!cat || cat.code !== 200) return { error: cat && cat.message ? cat.message : '目录获取失败' };
+        const nodes = [];
+        const walk = arr => (arr || []).forEach(n => { nodes.push(n); if (n.children && n.children.length) walk(n.children); });
+        walk(cat.data || []);
+        for (const node of nodes) {
+            if (epoch !== undefined && !isEpochAlive(epoch)) return null;
+            const c = await apiGetContent(courseId, node.id, CT.STUDENT_COURSE);
+            if (epoch !== undefined && !isEpochAlive(epoch)) return null;
+            if (!c || c.code !== 200) continue;
+            const list = Array.isArray(c.data) ? c.data : (c.data && c.data.list) || [];
+            for (const x of list) {
+                if (!x || !x.id) continue;
+                const id = String(x.id);
+                if (wrongDone.has(id)) continue;
+                wrongDone.add(id);
+                const resp = await apiGetExercise(x.id, CT.STUDENT_COURSE, courseId, null);
+                if (epoch !== undefined && !isEpochAlive(epoch)) return null;
+                if (resp && resp.code === 200 && resp.data) {
+                    const items = resp.data.questionAnswerItemVOList || [];
+                    const bad = items.some(it => {
+                        const st = Number(it && it.answerStatus);
+                        return st === 2 || st === 3;
+                    });
+                    if (bad) return { contentId: Number(x.id), catalogId: Number(node.id), title: node.title || '' };
+                }
+                await sleep(rnd(80, 150));
+            }
+        }
+        return null;
+    }
+
     // 处理完当前节后推进到下一节；由 doOneRound 尾部调用
-    async function autoAdvance() {
+    async function autoAdvance(epoch) {
+        if (epoch === undefined) epoch = runEpoch;
+        if (!isEpochAlive(epoch)) return false;
         const st = getAutoRun();
         if (!st || !st.active) return false;
         const courseId = st.courseId || currentCourseId();
-        if (!courseId) { setAutoRun(null); status('自动刷课：无法确定课程，已停止'); return false; }
+        if (!courseId) { stopRun('自动刷课：无法确定课程，已停止'); return false; }
 
-        const r = parseReaderRoute();
-        if (r && r.contentId) st.done = Array.from(new Set((st.done || []).concat([String(r.contentId)])));
+        const r = resolveActiveReaderRoute() || parseReaderRoute();
+        const handledId = lastHandledContentId || (r && r.contentId);
+        if (handledId) st.done = Array.from(new Set((st.done || []).concat([String(handledId)])));
         st.courseId = courseId;
         setAutoRun(st);
 
         const doneSet = new Set((st.done || []).map(String));
-        const next = await findNextTarget(courseId, doneSet);
+        const next = await findNextTarget(courseId, doneSet, epoch);
+        if (!isEpochAlive(epoch)) return false;
+        if (!(getAutoRun() || {}).active) return false;
 
-        if (next && next.error) { status('自动刷课：' + next.error + '，已停止'); setAutoRun(null); return false; }
+        if (next && next.error) { stopRun('自动刷课：' + next.error + '，已停止'); return false; }
         if (!next) {
-            setAutoRun(null);
-            status('★ 自动刷课完成：该课程已无未完成内容（共处理 ' + doneSet.size + ' 项）');
+            // 未完成内容处理完后，不急着结束：再扫描一遍历史错题（含进度已 100% 的页）。
+            const wrongDone = new Set((st.wrongDone || []).map(String));
+            status('未完成内容已推进完，开始复查历史错题...');
+            const wrong = await findWrongTarget(courseId, wrongDone, epoch);
+            if (!isEpochAlive(epoch)) return false;
+            st.wrongDone = Array.from(wrongDone);
+            setAutoRun(st);
+            if (wrong && wrong.error) { stopRun('错题复查失败：' + wrong.error); return false; }
+            if (wrong) {
+                status('发现历史错题 → 前往修正：' + String(wrong.title || wrong.contentId).slice(0, 18));
+                await sleep(rnd(400, 700));
+                if (!isEpochAlive(epoch)) return false;
+                gotoContent(courseId, wrong.catalogId, wrong.contentId);
+                return true;
+            }
+            status('★ 自动刷课完成：无未完成内容，历史错题已复查（共处理 ' + doneSet.size + ' 项）');
             stopRun('全部完成');
             return false;
         }
-        if (next.contentId === (r && r.contentId)) {
+        if (String(next.contentId) === String(handledId)) {
             // 没推进（例如服务端尚未更新进度）——避免原地打转
             st.stuck = (st.stuck || 0) + 1;
             setAutoRun(st);
-            if (st.stuck >= 3) { setAutoRun(null); status('自动刷课：连续 3 次未见推进，已停止'); stopRun('未见推进'); return false; }
+            if (st.stuck >= 3) { stopRun('自动刷课：连续 3 次未见推进，已停止'); return false; }
         } else {
             st.stuck = 0;
             setAutoRun(st);
@@ -2139,22 +2665,28 @@ function __TSH_NEW_ENGINE__() {
         status('自动刷课 → 下一节：' + String(next.title).slice(0, 18)
             + '（已处理 ' + doneSet.size + ' 项，剩余待刷）');
         await sleep(rnd(600, 1000));
+        if (!isEpochAlive(epoch)) return false;
+        if (!(getAutoRun() || {}).active) return false;
         gotoContent(courseId, next.catalogId, next.contentId);
         return true;
     }
 
     // 启动自动刷课（课程页与阅读器页都可调用）
-    async function startAutoRun() {
+    async function startAutoRun(epoch) {
+        if (epoch === undefined) epoch = runEpoch;
+        if (!isEpochAlive(epoch)) return false;
         const courseId = await resolveCourseId();
+        if (!isEpochAlive(epoch)) return false;
         if (!courseId) {
             status('未能确定课程：请进入课程内页，或在面板「课程」下拉中选择一门');
             return false;
         }
         const st = { active: true, courseId: courseId, done: [], stuck: 0 };
         // 记录当前已处理的节，避免重复
-        const r = parseReaderRoute();
+        const r = resolveActiveReaderRoute() || parseReaderRoute();
         if (r && r.contentId) st.done.push(String(r.contentId));
         setAutoRun(st);
+        if (!isEpochAlive(epoch)) return false;
 
         if (r) {
             // 已在阅读器：先处理当前节，其尾部会自动推进
@@ -2163,11 +2695,14 @@ function __TSH_NEW_ENGINE__() {
         }
         // 在课程页：直接定位到进度不足的第一项
         status('自动刷课：正在查找进度不足的内容...');
-        const next = await findNextTarget(courseId, new Set());
+        const next = await findNextTarget(courseId, new Set(), epoch);
+        if (!isEpochAlive(epoch)) return false;
         if (next && next.error) { status('自动刷课：' + next.error); setAutoRun(null); return false; }
         if (!next) { status('★ 该课程已无未完成内容'); setAutoRun(null); return false; }
         status('自动刷课 → 首节：' + String(next.title).slice(0, 18));
         await sleep(rnd(400, 700));
+        if (!isEpochAlive(epoch)) return false;
+        if (!(getAutoRun() || {}).active) return false;
         gotoContent(courseId, next.catalogId, next.contentId);
         return true;
     }
@@ -2181,11 +2716,13 @@ function __TSH_NEW_ENGINE__() {
     //   4. 题卡不只列前 5 条，另给题型分布汇总。
 
     // 等待内容渲染稳定：连续两次采样题卡数不再增长，或超时
-    async function waitForStableRender(maxMs) {
+    async function waitForStableRender(maxMs, epoch) {
         const deadline = Date.now() + (maxMs || 6000);
         let prev = -1, stable = 0;
         while (Date.now() < deadline) {
-            const n = $(SEL.exerciseItem).length;
+            if (epoch !== undefined && !isEpochAlive(epoch)) return { stable: false, items: 0, waited: true, cancelled: true };
+            const scope = getActivePreview() || $1(SEL.readerRoot) || document;
+            const n = $(SEL.exerciseItem, scope).length;
             if (n > 0 && n === prev) {
                 stable++;
                 if (stable >= 2) return { stable: true, items: n, waited: true };
@@ -2195,7 +2732,8 @@ function __TSH_NEW_ENGINE__() {
             prev = n;
             await sleep(400);
         }
-        return { stable: false, items: $(SEL.exerciseItem).length, waited: true };
+        const scope = getActivePreview() || $1(SEL.readerRoot) || document;
+        return { stable: false, items: $(SEL.exerciseItem, scope).length, waited: true };
     }
 
     // 取某选择器命中元素的 class 摘要（最多 6 个不同值）
@@ -2445,15 +2983,33 @@ function __TSH_NEW_ENGINE__() {
     let invalidRounds = 0;
     let statusEl = null;
     const MAX_ROUNDS = 500;
+    // 同一道错题在当前页面生命周期内最多重做 2 次，防止服务端持续判错时
+    // “回填同一答案→再提交→再判错”的无限循环（实测曾累到 460 次）。
+    const redoAttempts = new Map();
+    // 运行代号：启动新一轮 / 停止都会递增。所有异步流程在 await 后核对它，
+    // 防止已经点“停止”的旧轮次在某个 await 返回后继续提交、翻页或重新写回自动刷课状态。
+    let runEpoch = 0;
+    let autoRunEpoch = null;
+    // 本轮实际处理的 contentId（从可见题卡反查，非 URL 里可能过期的 contentId）
+    let lastHandledContentId = null;
+    function isEpochAlive(epoch) {
+        return epoch === undefined || epoch === runEpoch;
+    }
+    function isAutoEpochAlive(epoch) {
+        return epoch === runEpoch && running && autoRunEpoch === epoch && !!(getAutoRun() || {}).active;
+    }
 
-    async function doOneRound() {
+    async function doOneRound(epoch) {
+        if (epoch === undefined) epoch = runEpoch;
+        const alive = () => isEpochAlive(epoch);
+        if (!alive()) return;
         // 限流冷却（站点自身无退避，必须由脚本控制节奏）
         if (isRateLimited()) {
             status('限流冷却中 ' + rateLimitRemainSec() + 's，稍后自动继续');
             return;
         }
-        const route = parseReaderRoute();
-        if (!route) {
+        const route0 = parseReaderRoute();
+        if (!route0) {
             if (isCoursePage()) { status('请在课程中打开具体教材/课程章节'); return; }
             status('当前不是阅读器页面，请进入教材/课程阅读页');
             return;
@@ -2463,6 +3019,7 @@ function __TSH_NEW_ENGINE__() {
             invalidRounds++;
             if (invalidRounds >= 10) {
                 const reported = await reportIssue('核心 DOM 探针连续 10 轮未命中');
+                if (!alive()) return;
                 stopRun('脚本可能已失效（站点结构不匹配），' + (reported ? '已自动上报 issue' : '请检查/更新脚本'));
                 return;
             }
@@ -2470,6 +3027,7 @@ function __TSH_NEW_ENGINE__() {
         } else {
             invalidRounds = 0;
         }
+        if (!alive()) return;
 
         roundCount++;
         if (roundCount > MAX_ROUNDS) { stopRun('达到最大轮次保护(' + MAX_ROUNDS + ')，已停止'); return; }
@@ -2479,6 +3037,7 @@ function __TSH_NEW_ENGINE__() {
         // 自由模式记「末次」、闯关模式记「最高」，这直接决定反复提交的后果。
         // 读不到策略时按最保守处理（不试错），宁可少做也不冒险改成绩。
         const policy = await loadCoursePolicy();
+        if (!alive()) return;
         const strat = strategyOf(policy);
         if (!policy || !policy.loaded) {
             status('未能读取课程设置（' + ((policy && policy.error) || '未知') + '），本次按最保守策略执行');
@@ -2491,52 +3050,82 @@ function __TSH_NEW_ENGINE__() {
         // 取题前先等题卡渲染稳定（issue #2 实测反馈）：
         // 页面内容异步加载，首轮可能只渲染出 2 个题卡而实际有 17 个。
         // 若按未稳定的快照推进，只会处理其中一小部分内容。
-        await waitForStableRender(5000);
+        await waitForStableRender(5000, epoch);
+        if (!alive()) return;
+        // 站内翻页不改 URL；每次取题前按当前可见题卡容器重新解析真实 content/catalog。
+        const route = resolveActiveReaderRoute() || route0;
+        lastHandledContentId = route.contentId || null;
 
-        const data = await loadCurrentExercise();
-        if (!data) {
-            noProgressRounds++;
-            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续取题失败，已停止'); }
-            return;
+        let data = null;
+        if (route.contentId) {
+            data = await loadCurrentExercise(epoch);
+            if (!alive()) return;
+            if (!data) {
+                noProgressRounds++;
+                if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('连续取题失败，已停止'); }
+                return;
+            }
+        } else {
+            // 课程导览/目录说明等页面可能既没有题干接口，也没有 URL contentId：
+            // 不能当成取题失败退出，按阅读/导览页处理并尝试翻到下一页。
+            log('当前页无 contentId，按导览/阅读页处理');
         }
 
-        const questions = data.questionVOList || [];
+        const questions = data ? (data.questionVOList || []) : [];
         if (questions.length) {
-            // 语音评测题需真实录音，无法自动作答 —— 明确告知并跳过，避免误判为脚本故障
-            const speechCards = getExerciseItems().filter(cardNeedsSpeech);
-            if (speechCards.length) {
-                status('本节含 ' + speechCards.length + ' 道语音题（需真人录音），无法自动作答，直接跳过');
-                log('语音题卡片', speechCards);
+            // 组合题先展平为叶子题，再逐题判断是否必须真人录音。
+            // 只有“整页所有叶子题都必须录音”才整页跳过；听说客观题正常作答。
+            const leaves = flattenQuestions(questions);
+            const micLeaves = leaves.filter(isMicOnlyQuestion);
+            const answerable = leaves.filter(q => !isMicOnlyQuestion(q));
+            if (micLeaves.length && !answerable.length) {
+                status('本节 ' + micLeaves.length + ' 道题均需真人录音/跟读，只跳过不标记完成');
                 await sleep(rnd(600, 1000));
-                // 标记内容完成并尝试翻页，让用户自行处理语音题
-                if (route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
-                const movedBySpeech = await clickPagination('next');
+                if (!alive()) return;
+                // 只跳过，绝不调用 apiMarkContentDone：录音题没做就不能在侧栏打勾/记为完成。
+                rememberAutoDone(route.contentId);
+                const movedBySpeech = await clickPagination('next', epoch);
+                if (!alive()) return;
                 if (!movedBySpeech) {
                     noProgressRounds++;
                     if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('遇到语音题且无法翻页，已停止'); }
                 } else { noProgressRounds = 0; }
-                return;
+                return movedBySpeech ? 'advanced' : 'stalled';
+            }
+            if (micLeaves.length) {
+                log('本节含 ' + micLeaves.length + ' 道必须真人录音的题（将只跳过这些题，其余 ' + answerable.length + ' 题正常作答）', micLeaves);
             }
 
             // 判定是否已全部作答
-            const unanswered = questions.filter(q => !hasUserAnswer(q));
+            const unanswered = answerable.filter(q => !hasUserAnswer(q));
             if (unanswered.length) {
-                status('作答中（未答 ' + unanswered.length + '/' + questions.length + '）· '
+                status('作答中（未答 ' + unanswered.length + '/' + answerable.length + '）· '
                     + strat.mode + '（成绩记' + strat.gradeBy + '）');
+
+                // 已提交过一次的题会进入查看态（按钮为 Retry，文本框/选项不可写）。
+                // 必须先用 Retry 回到作答态，否则后面的标准答案回填与 AI 补答都会“写入失败”，
+                // 表现为每轮反复调 AI 却永远不提交。
+                if (await ensureEditableState(epoch) === false) {
+                    if (!alive()) return;
+                    status('当前题处于查看态，无法进入作答态');
+                }
+                if (!alive()) return;
 
                 // 路径 1：页面下发了答案就直接填。
                 // 注意：标准答案只在作答次数达到 errorNumShow 后才由服务端下发，
                 // 未必在首次取题时就有（见 DEVELOPMENT §11.3）。
-                const r = await fillByAnswerMap();
+                const r = await fillByAnswerMap(epoch);
+                if (!alive()) return;
                 log('页面答案填充结果', r);
                 await sleep(rnd(300, 600));
+                if (!alive()) return;
 
                 // 路径 2：AI 补答 —— **只针对主观题**。
                 //
                 // 客观题不需要 AI：轮询就能从服务端拿到权威 standardAnswer，
                 // 比 AI 更准（实测同一题 AI 五空全错、轮询得到的全对），且零 token 成本。
                 // 主观题才是 AI 唯一必要的场景 —— 服务端对它们不下发答案。
-                let left = questions.filter(q => !hasUserAnswer(q));
+                let left = answerable.filter(q => !hasUserAnswer(q));
                 // 分流优先采用**服务端行为证据**（gradedKindOf），标签只作兜底：
                 // 有返回时以 answerStatus 为准，避免站点标签不准导致白调 AI 或白轮询。
                 const kindMap = buildAnswerMap(currentResp);
@@ -2549,14 +3138,16 @@ function __TSH_NEW_ENGINE__() {
                 if (subjectiveLeft.length) {
                     if (aiEnabled()) {
                         status('主观题 ' + subjectiveLeft.length + ' 道（服务端不下发答案），改用 AI 作答');
-                        const ai = await fillByAI(subjectiveLeft);
+                        const ai = await fillByAI(subjectiveLeft, epoch);
+                        if (!alive()) return;
                         log('AI 补答结果', ai);
                         if (ai.failed && ai.failed.length) log('AI 未覆盖的题', ai.failed);
                         await sleep(rnd(400, 800));
+                        if (!alive()) return;
                     } else {
                         status('本节含 ' + subjectiveLeft.length + ' 道主观题，服务端不下发答案 —— 需配置 AI 才能作答');
                     }
-                    left = questions.filter(q => !hasUserAnswer(q));
+                    left = answerable.filter(q => !hasUserAnswer(q));
                 }
                 const objectivePending = left.filter(q => !isSubjective(q)).length;
                 if (objectivePending) {
@@ -2579,7 +3170,7 @@ function __TSH_NEW_ENGINE__() {
                 // 只补空白（见 retryUntilAnswer），并最终用服务端答案闭环提交，
                 // 因此实际是单调改善：中途中断最多停在当前水平，不会比不试错更差。
                 const amap = buildAnswerMap(currentResp);
-                const hasOfficialAnswer = questions.length > 0 && questions.every(q => {
+                const hasOfficialAnswer = answerable.length > 0 && answerable.every(q => {
                     const a = amap.get(Number(q.id));
                     return !!(a && a.answer);
                 });
@@ -2594,11 +3185,13 @@ function __TSH_NEW_ENGINE__() {
                                 + ' —— 保持当前答案不变，只补空白，拿到服务端答案后闭环覆盖');
                         }
                         status('试错取答案：服务端在答错 ' + threshold + ' 次后下发标准答案');
-                        const got = await retryUntilAnswer(route, questions, threshold);
+                        const got = await retryUntilAnswer(route, answerable, threshold, epoch);
+                        if (!alive()) return;
                         if (!got) status('试错未取得标准答案，按当前作答提交');
-                        left = questions.filter(q => !hasUserAnswer(q));
+                        left = answerable.filter(q => !hasUserAnswer(q));
                     }
                 }
+                if (!alive()) return;
 
                 // 站点前端有硬门禁：未答完提交会被拦下（请完成所有习题后再提交）。
                 if (left.length) {
@@ -2608,16 +3201,21 @@ function __TSH_NEW_ENGINE__() {
                     // 交给 loop 尾部的 autoAdvance 继续：它会把当前 contentId 记入 done，
                     // 于是不会反复回到这里，而是跳到下一节。
                     if ((getAutoRun() || {}).active) {
-                        status('本节 ' + left.length + ' 题无法自动作答（语音题需真人录音），跳过并继续下一节');
-                        return;
+                        status('本节 ' + left.length + ' 题暂无法自动作答，先跳过并继续后面的内容');
+                        rememberAutoDone(route.contentId);
+                        const skipped = await clickPagination('next', epoch);
+                        if (!alive()) return;
+                        if (skipped) { noProgressRounds = 0; return 'advanced'; }
+                        return 'stalled';
                     }
                     stopRun('仍有 ' + left.length + ' 题无法作答，已停止以免空提交。');
-                    return;
+                    return 'idle';
                 }
 
-                await submitAnswers();
+                await submitAnswers(epoch);
+                if (!alive()) return;
                 noProgressRounds = 0;
-                return;
+                return 'submitted';
             }
             // 已全部作答：doRecord 有值即说明服务端已记录。
             //
@@ -2625,79 +3223,139 @@ function __TSH_NEW_ENGINE__() {
             // 就值得重做一次把它覆盖掉 —— 否则这一节的分数会永久停在错误值上。
             // 这正是「拿分」的关键：站点既然后来给了正确答案，就没有理由让它白给。
             const doneMap = buildAnswerMap(currentResp);
-            const redoList = questions.filter(q => {
+            const redoList = answerable.filter(q => {
                 const a = doneMap.get(Number(q.id));
                 if (!a) return false;
                 const st = Number(a.status);
                 if (st === 1) return false;        // 已答对
                 if (st === -1) return false;       // 主观题，服务端不自动判分
+                if ((redoAttempts.get(Number(q.id)) || 0) >= 2) return false; // 同题重做上限
                 return !!a.answer;                 // 答错 且 有官方答案 → 可覆盖
             });
 
             if (redoList.length) {
                 status('本节有 ' + redoList.length + ' 题答错且服务端已下发标准答案，重做覆盖');
-                if (await ensureEditableState()) {
-                    const rr = await fillByAnswerMap();
+                if (await ensureEditableState(epoch)) {
+                    if (!alive()) return;
+                    const rr = await fillByAnswerMap(epoch);
+                    if (!alive()) return;
                     log('重做回填', rr);
                     if (rr.filled) {
                         await sleep(rnd(400, 800));
-                        await submitAnswers();
+                        if (!alive()) return;
+                        redoList.forEach(q => redoAttempts.set(Number(q.id), (redoAttempts.get(Number(q.id)) || 0) + 1));
+                        await submitAnswers(epoch);
+                        if (!alive()) return;
                         noProgressRounds = 0;
-                        return;
+                        return 'submitted';
                     }
                     status('重做未能填入答案（可能在查看态下无可写元素）');
                 } else {
+                    if (!alive()) return;
                     status('无法进入作答态，跳过重做');
                 }
             }
+            if (!alive()) return;
+            // 答错但服务端还没下发答案的题：继续用当前答案提交累计次数，
+            // 达到 errorNumShow 后取回标准答案并重做，而不是直接略过留下错题。
+            const wrongNoAnswer = answerable.filter(q => {
+                const a = doneMap.get(Number(q.id));
+                if (!a) return false;
+                const st = Number(a.status);
+                return Number.isFinite(st) && st !== 1 && st !== -1 && st !== 0 && !a.answer;
+            });
+            if (wrongNoAnswer.length) {
+                const threshold2 = answerRevealThreshold(policy);
+                if (Number.isFinite(threshold2)) {
+                    status('本节有 ' + wrongNoAnswer.length + ' 题答错且答案未显示，继续试错以获取标准答案');
+                    const got = await retryUntilAnswer(route, answerable, threshold2, epoch);
+                    if (!alive()) return;
+                    if (got) return 'submitted';
+                    status('错题暂未取得标准答案，先推进后面的内容');
+                }
+            }
+            if (!alive()) return;
 
-            status('本节已作答完成（成绩记' + strat.gradeBy + '），推进下一节');
+            const micUnfinished = micLeaves.filter(q => !hasUserAnswer(q));
+            const canMarkDone = micUnfinished.length === 0;
+            if (canMarkDone) status('本节已作答完成（成绩记' + strat.gradeBy + '），推进下一节');
+            else status('客观题已完成；仍有 ' + micUnfinished.length + ' 道 oral_* 需真人录音，不标记整节完成');
             noProgressRounds = 0;
-            if (route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
-            const movedNext = await clickPagination('next');
+            if (canMarkDone && route.catalogId) await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
+            if (!alive()) return;
+            rememberAutoDone(route.contentId);
+            const movedNext = await clickPagination('next', epoch);
+            if (!alive()) return;
             if (!movedNext) {
                 noProgressRounds++;
                 if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成'); }
                 else status('未检测到下一页（' + noProgressRounds + '/3），等待后重试');
             }
-            return;
+            return movedNext ? 'advanced' : 'stalled';
         }
 
         // 2) 无题（阅读类内容）：标记完成 + 翻页
-        if (route.catalogId) {
+        if (route.catalogId && route.contentId) {
             await apiMarkContentDone(route.bizId, route.catalogId, route.contentId || 0);
         }
+        if (!alive()) return;
         status('翻下一页');
-        const moved = await clickPagination('next');
+        rememberAutoDone(route.contentId);
+        const moved = await clickPagination('next', epoch);
+        if (!alive()) return;
         if (!moved) {
             noProgressRounds++;
-            if (noProgressRounds >= 3) { noProgressRounds = 0; stopRun('已到最后一页，全部完成'); }
+            if (noProgressRounds >= 3 && !(getAutoRun() || {}).active) {
+                noProgressRounds = 0; stopRun('已到最后一页，全部完成');
+            } else if (noProgressRounds >= 3) {
+                status('站内下一页不可用，交给目录继续推进');
+            }
             else status('未检测到下一页（' + noProgressRounds + '/3），等待后重试');
         } else {
             noProgressRounds = 0;
         }
+        return moved ? 'advanced' : 'stalled';
     }
 
-    async function loop() {
-        if (!running) return;
+    async function loop(epoch) {
+        if (epoch === undefined) epoch = runEpoch;
+        if (!isAutoEpochAlive(epoch)) return;
+        let outcome = 'idle';
         try {
-            await doOneRound();
+            outcome = await doOneRound(epoch);
         } catch (e) {
             log('轮次异常', e);
+            if (!isEpochAlive(epoch)) return;
             status('轮次异常：' + (e && e.message ? e.message : e));
+            outcome = 'retry';
         }
-        if (!running) return;
-        // 自动连续刷课：一轮结束后推进到下一节。
-        // autoAdvance 走 location.href 导航，本页随即重载 → 直接返回结束本页循环，
-        // 新页面加载后由启动逻辑从持久化状态恢复继续刷。
-        if ((getAutoRun() || {}).active) {
-            const advanced = await autoAdvance();
-            if (advanced) return;
+        if (!isAutoEpochAlive(epoch)) return;
+        // 【核心节奏】
+        // advanced / submitted / retry 都表示站内页面已经推进或还在原地等确认：
+        // 继续在当前 SPA 页面循环，不再每题整页刷新、重载目录/题目/插件。
+        // 只有站内“下一页”确实走不动（stalled）时，才走 autoAdvance 跨目录导航。
+        if (outcome !== 'stalled') {
+            const delay = outcome === 'advanced' ? rnd(1500, 2500)
+                : outcome === 'submitted' ? rnd(3000, 5000)
+                : rnd(6000, 10000);
+            timer = setTimeout(() => {
+                if (isAutoEpochAlive(epoch)) loop(epoch);
+            }, delay);
+            return;
         }
-        timer = setTimeout(loop, rnd(6000, 10000));
+        const advanced = await autoAdvance(epoch);
+        if (advanced) return;                      // autoAdvance 整页跳转后本页卸载
+        if (!isAutoEpochAlive(epoch)) return;
+        timer = setTimeout(() => {
+            if (isAutoEpochAlive(epoch)) loop(epoch);
+        }, rnd(6000, 10000));
     }
 
     function stopRun(msg) {
+        // 先作废运行代号：已经发出但尚未返回的 await 回来后必须立刻退出，
+        // 不能再用旧轮次写回 autoRun / 提交 / 翻页。
+        runEpoch++;
+        autoRunEpoch = null;
         running = false;
         if (timer) { clearTimeout(timer); timer = null; }
         setAutoRun(null);                        // 停止时一并清掉跨页状态
@@ -2801,6 +3459,7 @@ function __TSH_NEW_ENGINE__() {
             '  <input id="b6-ai-key" class="b6-in" type="password" placeholder="API Key">' +
             '  <input id="b6-ai-model" class="b6-in" placeholder="模型名">' +
             '  <button id="b6-ai-save" class="b6-sm-btn" style="width:100%">保存 AI 设置</button>' +
+            '  <button id="b6-ai-test" class="b6-sm-btn" style="width:100%;margin-top:6px">测试模型连接</button>' +
             '  <div class="b6-glabel" style="margin-top:12px">Report · 失效上报</div>' +
             '  <div id="b6-rp-auth" style="display:none">' +
             '    <p style="font-size:12px;color:#7A8EA0;margin-bottom:6px">失效自动上报未授权（默认关闭）。</p>' +
@@ -2845,19 +3504,25 @@ function __TSH_NEW_ENGINE__() {
         $1('#b6-start').addEventListener('click', async () => {
             const b = $1('#b6-start');
             if (running || (getAutoRun() || {}).active) { stopRun('已停止'); return; }
+            const epoch = ++runEpoch;
+            autoRunEpoch = epoch;
             running = true; roundCount = 0; noProgressRounds = 0; invalidRounds = 0;
             b.textContent = '停止';
             // 在课程页/目录页点击 → 自动定位到进度不足的内容并跳转；
             // 在阅读器页点击 → 启动跨节连续刷（本页先处理，尾部自动推进）。
-            const ok = await startAutoRun();
-            if (!ok) { running = false; b.textContent = '开始刷课'; return; }
+            const ok = await startAutoRun(epoch);
+            if (epoch !== runEpoch) return;           // 期间点了停止：旧启动不能改写按钮/状态
+            if (!ok) {
+                running = false; autoRunEpoch = null; b.textContent = '开始刷课'; return;
+            }
             status('运行中（自动连续刷课）');
-            loop();
+            loop(epoch);
         });
         $1('#b6-one').addEventListener('click', async () => {
+            const epoch = runEpoch;
             status('执行一轮...');
-            await doOneRound();
-            status('本轮完成');
+            await doOneRound(epoch);
+            if (epoch === runEpoch) status('本轮完成');
         });
         $1('#b6-x').addEventListener('click', () => {
             if (studyTimer) stopStudyFarm();
@@ -2928,6 +3593,28 @@ function __TSH_NEW_ENGINE__() {
             saveAiConfig();
             status('AI 设置已保存' + (aiConfig.enabled ? '（已启用）' : '（未启用）'));
         });
+        $1('#b6-ai-test').addEventListener('click', async () => {
+            const testBtn = $1('#b6-ai-test');
+            const cfg = Object.assign({}, aiConfig, {
+                enabled: $1('#b6-ai-en').checked,
+                baseUrl: $1('#b6-ai-url').value.trim(),
+                apiKey: $1('#b6-ai-key').value.trim(),
+                model: $1('#b6-ai-model').value.trim()
+            });
+            testBtn.disabled = true;
+            status('正在测试模型连接...');
+            const r = await testAiConnection(cfg);
+            testBtn.disabled = false;
+            if (r.ok) {
+                const msg = 'AI 连接正常 · ' + r.format + ' · ' + r.ms + 'ms · 回复：' + (r.reply || '正常');
+                status(msg);
+                show('== AI 模型连接测试 ==\n' + msg + (cfg.enabled ? '' : '\n提示：配置可以使用，但“启用 AI 补答”尚未勾选，答题前记得勾选并保存。'));
+            } else {
+                const msg = 'AI 连接失败：' + r.message;
+                status(msg);
+                show('== AI 模型连接测试 ==\n' + msg);
+            }
+        });
 
         // 上报设置
         loadReportConfig();
@@ -2967,6 +3654,10 @@ function __TSH_NEW_ENGINE__() {
         });
 
         log('v' + SCRIPT_VERSION + ' 已加载');
+        if ((getAutoRun() || {}).active) {
+            const sb = $1('#b6-start');
+            if (sb) sb.textContent = '停止';
+        }
 
         // 环境提示：装错版本（落在旧站）时直接说明，避免用户以为脚本坏了
         const env = detectEnvironment();
@@ -2993,12 +3684,19 @@ function __TSH_NEW_ENGINE__() {
     (function resumeAutoRun() {
         const st = getAutoRun();
         if (!st || !st.active) return;
+        // 在定时器真正触发前就占住这一轮的 epoch；
+        // 用户若在这 2.2s 内点停止，stopRun 会使其失效，旧回调不得再把 running 设回 true。
+        const pendingEpoch = ++runEpoch;
+        autoRunEpoch = pendingEpoch;
         setTimeout(() => {
+            if (pendingEpoch !== runEpoch || autoRunEpoch !== pendingEpoch) return;
+            const cur = getAutoRun();
+            if (!cur || !cur.active) return;
             const b = $1('#b6-start');
             if (b) b.textContent = '停止';
             running = true; roundCount = 0; noProgressRounds = 0; invalidRounds = 0;
-            status('自动刷课：已恢复运行（已处理 ' + ((st.done || []).length) + ' 项）');
-            loop();
+            status('自动刷课：已恢复运行（已处理 ' + ((cur.done || []).length) + ' 项）');
+            loop(pendingEpoch);
         }, 2200);
     })();
 
@@ -3023,7 +3721,7 @@ function __TSH_OLD_ENGINE__() {
     // 派发 click（实测对 Angular (click) 绑定有效）
     function click(el) {
         if (!el) return false;
-        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window) }));
         return true;
     }
     // 完整鼠标序列（部分组件监听 pointer/mouse 组合，顺序须与真实浏览器一致）
@@ -3062,7 +3760,7 @@ function __TSH_OLD_ENGINE__() {
 
     // ================= 脚本有效性检测 + GitHub Issue 上报 =================
     // 用途：开源托管时，若网站改版导致脚本失效，自动向 GitHub 发 issue（需用户同意；24h 去重防刷）
-    const SCRIPT_VERSION = '2.3.0'; // 与 @version 保持一致
+    const SCRIPT_VERSION = '2.3.0-test.10'; // 与 @version 保持一致
     const REPORT_KEY = 'tsh_auto_brush_report';
     let reportConfig = { consent: null, consentVersion: '', enabled: false, owner: '', repo: '', token: '', lastReport: 0 };
     function loadReportConfig() {
@@ -4486,19 +5184,19 @@ function __TSH_OLD_ENGINE__() {
 
     // 供排错使用：在 Console 里执行 window.__TSH_BRUSH__ 可查看状态
     globalThis.__TSH_BRUSH__ = {
-        version: '2.3.0',
+        version: '2.3.0-test.10',
         engine: isNewSite ? 'new' : (isLegacySite ? 'legacy' : 'idle'),
         path: path
     };
 
     if (isNewSite) {
-        try { console.log('[刷课] 检测到新版站点，启动新版引擎 v2.3.0'); } catch (e) {}
+        try { console.log('[刷课] 检测到新版站点，启动新版引擎 v2.3.0-test.10'); } catch (e) {}
         __TSH_NEW_ENGINE__();
         return;
     }
 
     if (isLegacySite) {
-        try { console.log('[刷课] 检测到旧站 /legacy/，启动旧站引擎 v2.3.0'); } catch (e) {}
+        try { console.log('[刷课] 检测到旧站 /legacy/，启动旧站引擎 v2.3.0-test.10'); } catch (e) {}
         __TSH_OLD_ENGINE__();
         return;
     }

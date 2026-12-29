@@ -362,8 +362,8 @@ function makeFetch(recorder) {
 
   console.log('\n[12] 元数据');
   // 版本号动态读取，避免每次升版都要改测试（此前写死 2.1.0 导致升版即失败）
-  const metaVer = (src.match(/@version\s+([\d.]+)/) || [])[1];
-  ok('@version 存在且为语义化版本 (' + metaVer + ')', !!metaVer && /^\d+\.\d+\.\d+$/.test(metaVer));
+  const metaVer = (src.match(/@version\s+([^\s]+)/) || [])[1];
+  ok('@version 存在且为语义化版本 (' + metaVer + ')', !!metaVer && /^\d+\.\d+\.\d+(-[\w.-]+)?$/.test(metaVer));
   const sv = [...src.matchAll(/SCRIPT_VERSION\s*=\s*'([^']*)'/g)].map(m => m[1]);
   ok('SCRIPT_VERSION 均与 @version 一致', sv.length > 0 && sv.every(v => v === metaVer), sv);
   ok('@match 覆盖站点', /@match\s+\*:\/\/www\.tsinghuaelt\.com\/\*/.test(src));
