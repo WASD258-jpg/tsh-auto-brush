@@ -20,12 +20,13 @@
 const fs = require('fs');
 const path = require('path');
 
-const REPO = path.resolve(__dirname, '..', '..', 'tsh-auto-brush');
+// 当前仓库根目录（与 build-dual.js 同级）
+const REPO = path.resolve(__dirname, '..');
 const OUT = path.join(REPO, 'tsh-auto-brush.user.js');
 const ENGINES = path.join(REPO, 'engines');
 
 const VERSION = fs.readFileSync(path.join(ENGINES, 'new-engine.user.js'), 'utf8')
-  .match(/@version\s+([\d.]+)/)[1];
+  .match(/@version\s+([^\s]+)/)[1];
 
 // ---------- 读取两个引擎源码 ----------
 function loadEngine(file) {
@@ -129,7 +130,8 @@ const META = `// ==UserScript==
 // @author       WASD258-jpg
 // @match        *://www.tsinghuaelt.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      *
 // @license      GPL-3.0-only
 // @icon         https://www.tsinghuaelt.com/favicon.ico
 // @homepageURL  https://github.com/WASD258-jpg/tsh-auto-brush

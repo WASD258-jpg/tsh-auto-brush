@@ -6,7 +6,8 @@
 // @author       WASD258-jpg
 // @match        *://www.tsinghuaelt.com/*
 // @run-at       document-idle
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      *
 // @license      GPL-3.0-only
 // @icon         https://www.tsinghuaelt.com/favicon.ico
 // @homepageURL  https://github.com/WASD258-jpg/tsh-auto-brush
@@ -34,7 +35,7 @@ const rw = () => WORDS[rnd(0, WORDS.length)];
 // 派发 click（实测对 Angular (click) 绑定有效）
 function click(el) {
     if (!el) return false;
-    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window) }));
     return true;
 }
 // 完整鼠标序列（部分组件监听 pointer/mouse 组合，顺序须与真实浏览器一致）

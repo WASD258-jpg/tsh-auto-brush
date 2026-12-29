@@ -14,7 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const REPO = path.resolve(__dirname, '..', '..', 'tsh-auto-brush');
+const REPO = path.resolve(__dirname, '..');
 const SCRIPT = path.join(REPO, 'tsh-auto-brush.user.js');
 const src = fs.readFileSync(SCRIPT, 'utf8');
 
@@ -204,7 +204,7 @@ console.log('\n[7] 新版引擎的选择器确实在（证明新引擎被完整�
 console.log('\n[8] 版本号一致性（拼接易引入：引擎内 SCRIPT_VERSION 停留在来源版本）');
 {
   const c = src;
-  const metaVer = (c.match(/@version\s+([\d.]+)/) || [])[1];
+  const metaVer = (c.match(/@version\s+([^\s]+)/) || [])[1];
   ok('@version 存在', !!metaVer, metaVer);
 
   // 两个引擎各自的 SCRIPT_VERSION 都必须等于 @version
@@ -215,7 +215,7 @@ console.log('\n[8] 版本号一致性（拼接易引入：引擎内 SCRIPT_VERSI
   });
 
   // 分发器日志不得硬编码版本
-  const logs = [...c.matchAll(/启动新版引擎 v([\d.]+)|启动旧站引擎 v([\d.]+)/g)].map(m => m[1] || m[2]);
+  const logs = [...c.matchAll(/启动新版引擎 v([^\s'"]+)|启动旧站引擎 v([^\s'"]+)/g)].map(m => m[1] || m[2]);
   logs.forEach((v, i) => eq('分发器日志版本 ' + (i + 1), v, metaVer));
 
   // 面板副标题不得硬编码「新站适配」（旧站引擎里会误导）
